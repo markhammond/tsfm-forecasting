@@ -96,40 +96,40 @@ public class KeyValueCacheTests
         Close(whole.reshape(Windows, rollouts, horizon, 6), tokenizer.DecodeAdded(s1, s2, a, b), "added bars");
     }
 
-    /// <summary>The whole call both ways: same draws, same tokens, and so the same summaries and
-    /// paths to rounding. Three windows in passes of two leave a short final pass.</summary>
+    /// <summary>The whole call both ways: same draws, same tokens, and so the same paths and
+    /// quantiles to rounding. Three windows in passes of two leave a short final pass.</summary>
     [Theory]
-    [InlineData(false, 5)]
-    [InlineData(false, 1)]
-    [InlineData(true, 2)]
-    public void ForecastsAgreeWithAndWithoutTheCache(bool greedy, int rollouts)
+    [InlineData(1f, 5)]
+    [InlineData(1f, 1)]
+    [InlineData(0f, 2)]
+    public void ForecastsAgreeWithAndWithoutTheCache(float temperature, int rollouts)
     {
         const int horizon = 6;
-        using var forecaster = new KronosForecaster(Tokenizer(), Model(), new Device("cpu")) { MaxContext = 64 };
-        var bars = Context + Windows - 1;
-        var ohlcva = new float[bars * KronosForecaster.Channels];
-        var times = new long[bars];
-        for (var i = 0; i < bars; i++)
+        using var forecaster = new KronosForecaster(Tokenizer(), Model(), 64, new Device("cpu"))
+            { Rollouts = rollouts, Temperature = temperature, TopP = 0.9f, MaxRowsPerPass = 2 };
+        var ohlcva = new float[(Context + Windows) * BarSeries.Channels];
+        var times = new long[Context + Windows];
+        for (var i = 0; i < times.Length; i++)
         {
             for (var c = 0; c < 6; c++) ohlcva[i * 6 + c] = (c < 4 ? 100f : 900f) + 3f * MathF.Sin(i / 3f + c);
             times[i] = 1_772_000_000_000 + i * 300_000L;
         }
+        var bars = new BarSeries[Windows];
+        for (var w = 0; w < Windows; w++)
+            bars[w] = new BarSeries(ohlcva.AsMemory(w * 6, Context * 6), times.AsMemory(w, Context));
 
-        (float[] lean, int[] up, float[] spread, float[] path) Forecast(bool cached)
+        (float[] paths, double[] returns) Forecast(bool cached)
         {
             forecaster.KeyValueCache = cached;
-            var o = (new float[Windows], new int[Windows], new float[Windows],
-                new float[KronosForecaster.PathLength(bars, Context, horizon)]);
-            Assert.True(forecaster.InferPath(ohlcva, times, o.Item1, o.Item2, o.Item3, o.Item4,
-                Context, horizon, rollouts, greedy, 1f, 0.9f, batch: 2));
+            var o = (new float[Windows * rollouts * horizon * 6], new double[forecaster.BatchOutputLength(Windows, horizon)]);
+            forecaster.SamplePaths(bars, horizon, o.Item1);
+            forecaster.ForecastBatch(bars, horizon, o.Item2);
             return o;
         }
 
         Assert.True(forecaster.KeyValueCache, "the cache is the default");
         var (with, without) = (Forecast(true), Forecast(false));
-        Assert.Equal(without.up, with.up);
-        Close(tensor(without.lean), tensor(with.lean), "lean", 1e-4);
-        if (!greedy && rollouts > 1) Close(tensor(without.spread), tensor(with.spread), "dispersion", 1e-4);
-        Close(tensor(without.path), tensor(with.path), "path");
+        Close(tensor(without.paths), tensor(with.paths), "paths");
+        Close(tensor(without.returns).@float(), tensor(with.returns).@float(), "returns", 1e-4);
     }
 }

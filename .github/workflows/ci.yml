@@ -43,6 +43,10 @@ jobs:
       - name: Test
         run: dotnet test tests/Tsfm.Forecasting.Kronos.Tests -c Release --nologo --no-build
 
+      # Every model against the shared interfaces, on random-init ones.
+      - name: Contract tests
+        run: dotnet test tests/Tsfm.Forecasting.Tests -c Release --nologo
+
       # The checkpoint tests are vacuous here by design: the TimesFM checkpoint is ~1.2 GB
       # and non-commercially licensed, so it is never fetched on a runner. The batch tests
       # run on a random-init model and do bite.

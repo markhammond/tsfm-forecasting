@@ -1,8 +1,3 @@
-using System.Reflection;
-
-using Tsfm.Forecasting;
-using Tsfm.Forecasting.Kronos;
-
 namespace Tsfm.Forecasting.Kronos.Weights;
 
 /// <summary>
@@ -13,18 +8,12 @@ namespace Tsfm.Forecasting.Kronos.Weights;
 /// drift underneath it — which matters wherever a published result is content-addressed
 /// over the code but not over the model that produced it.</para>
 /// </summary>
-public sealed class KronosMini : EmbeddedCheckpoint
+public static class KronosMini
 {
-    public static readonly KronosMini Instance = new();
-
-    public override string Name => "NeoQuasar--Kronos-mini@f4e68697d9d5aed55cef5c96aabc3376bcad9f81";
-
-    /// <inheritdoc/>
-    public override int MaxContext => 2048;
-
-    protected override Assembly Host => typeof(KronosMini).Assembly;
-    protected override string ModelResource => "kronos.model";
-    protected override string ModelConfigResource => "kronos.model.config";
-    protected override string TokenizerResource => "kronos.tokenizer";
-    protected override string TokenizerConfigResource => "kronos.tokenizer.config";
+    public static readonly KronosWeights Instance = new(
+        new EmbeddedWeights(typeof(KronosMini).Assembly, "NeoQuasar--Kronos-mini@f4e68697d9d5aed55cef5c96aabc3376bcad9f81",
+            "kronos.model", "kronos.model.config"),
+        new EmbeddedWeights(typeof(KronosMini).Assembly, "NeoQuasar--Kronos-Tokenizer-2k@26966d0035065a0cae0ebad7af8ece35bc1fb51c",
+            "kronos.tokenizer", "kronos.tokenizer.config"),
+        MaxContext: 2048);
 }

@@ -7,10 +7,9 @@
 //   Kronos   samples rollouts, so P(up) is the empirical share of positive draws.
 //   TimesFM  emits trained quantiles, so P(up) is where zero falls among them.
 //
-// Both predict the PATH MEAN over the horizon, because that is what Kronos's `lean`
-// already is (mean of horizon closes against the anchor). Scoring a terminal return
-// against a path-mean forecast would penalise Kronos for a definition it never used.
+// Both predict the PATH MEAN over the horizon: the mean of its closes against the anchor.
 
+using Tsfm.Forecasting;
 using Tsfm.Forecasting.Kronos;
 using Tsfm.Forecasting.Kronos.Weights;
 using Tsfm.Forecasting.TimesFm;
@@ -54,7 +53,8 @@ Console.WriteLine($"span        : {rows[0].Time:u} .. {rows[^1].Time:u}");
 Console.WriteLine($"context 384, rollouts {Rollouts}, horizons {string.Join(",", horizons)}\n");
 
 using var kronos = KronosForecaster.Load(KronosSmall.Instance, device);
-var timesfm = TimesFmForecaster.Load(
+kronos.Rollouts = Rollouts;
+using var timesfm = TimesFmForecaster.Load(
     Path.Combine(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../..")),
         "checkpoints", "timesfm-3.0-pytorch"), device);
 var quantiles = timesfm.Config.Quantiles;
@@ -77,29 +77,31 @@ foreach (var h in horizons)
         realised[a] = sum / h / rows[i].C - 1.0;
     }
 
-    // ── Kronos: one batched call covers every window in the slice ──────────
-    var first = anchorIdx[0] - Context + 1;
-    var lastBar = anchorIdx[^1];
-    var sliceLen = lastBar - first + 1;
-    var rowsOut = KronosForecaster.OutputCount(sliceLen, Context);
-    var lean = new float[rowsOut]; var up = new int[rowsOut]; var disp = new float[rowsOut];
+    BarSeries[] windows = [.. anchorIdx.Select(i => new BarSeries(
+        ohlcva.AsMemory((i - Context + 1) * 6, Context * 6), timesMs.AsMemory(i - Context + 1, Context)))];
 
+    // ── Kronos: the share of sampled paths whose mean close is above the anchor ──
     var sw = System.Diagnostics.Stopwatch.StartNew();
-    var ok = kronos.Infer(ohlcva.AsSpan(first * 6, sliceLen * 6), timesMs.AsSpan(first, sliceLen),
-        lean, up, disp, Context, h, Rollouts, greedy: false, temperature: 1f, topP: 1f);
+    var paths = new float[windows.Length * Rollouts * h * BarSeries.Channels];
+    kronos.SamplePaths(windows, h, paths);
     sw.Stop();
-    Console.WriteLine($"  kronos   : {rowsOut} windows in {sw.Elapsed.TotalSeconds:F0}s  ok={ok}");
+    Console.WriteLine($"  kronos   : {windows.Length} windows in {sw.Elapsed.TotalSeconds:F0}s");
 
     var kProb = new double[anchorIdx.Count];
-    for (var a = 0; a < anchorIdx.Count; a++) kProb[a] = up[a] / (double)Rollouts;
+    for (var a = 0; a < anchorIdx.Count; a++)
+        kProb[a] = Enumerable.Range(0, Rollouts).Count(r =>
+        {
+            double sum = 0;
+            for (var j = 0; j < h; j++) sum += paths[((a * Rollouts + r) * h + j) * BarSeries.Channels + 3];
+            return sum / h > rows[anchorIdx[a]].C;
+        }) / (double)Rollouts;
 
     // ── TimesFM: one forward pass per anchor yields every horizon at once ──
     var tProb = new double[anchorIdx.Count];
     sw.Restart();
     for (var a = 0; a < anchorIdx.Count; a++)
     {
-        var i = anchorIdx[a];
-        var q = timesfm.Forecast(ohlcva.AsSpan((i - Context + 1) * 6, Context * 6), h);
+        var q = timesfm.Forecast(windows[a], h);
         // Path mean per quantile, then the implied P(up).
         var mean = new double[quantiles.Length];
         for (var qi = 0; qi < quantiles.Length; qi++)

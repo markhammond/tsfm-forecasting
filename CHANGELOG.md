@@ -1,23 +1,77 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+One API over every model. It changes the interfaces all the packages are built on, so this time
+update them together: a model package from 0.2.0 does not load with this `Tsfm.Forecasting`.
+
+### Every model
+
+- `IBarForecaster` (new): quantiles of the close's return from `BarSeries`, with each model's
+  `MaxContext`, `MaxHorizon`, `ReadsBarTimes`, `MaxRowsPerPass` and `CheckpointName`. All four
+  implement it. `IQuantileForecaster` extends it with joint forecasts of any series, and is
+  implemented by TimesFM, t0 and Timestral as before.
+- `BarSeries` (new) carries the bars, their close times and those of the bars to come, for
+  markets that close.
+- What a model cannot do it refuses, alike for each: a context or horizon past its limit, a missing
+  value it cannot represent, an infinite one, times that do not run on. TimesFM used to read NaN
+  as 0, Kronos to forecast from a window that one NaN had emptied of information, and t0 to
+  answer one infinite value with a price of 0 at every quantile.
+- Entries of a joint batch that differ in their target alone share one pass. Six targets of one
+  context cost 2 to 6% more than one, where they cost 3.5 to 4 times as much.
+- Forecasters are disposable, which frees the model. Layers free their inputs as they go, which
+  nearly halves what a TimesFM pass of 64 windows holds.
+- Forecasts are those of 0.2.0 bit for bit, but for Kronos's cache and entries that now share a
+  pass, which agree to float32 rounding, and for what is listed below.
+
+| 0.2.0 | 0.3.0 |
+|---|---|
+| `Forecast(ohlcva, horizon)` | `Forecast(new(ohlcva), horizon)`, an extension: needs `using Tsfm.Forecasting` |
+| `ForecastBatch` of `ReadOnlyMemory<float>` | of `BarSeries` |
+| `ForecastJoint`, `BatchOutputLength` | the same calls, now extensions |
+| `ICheckpoint`, `DirectoryCheckpoint`, `EmbeddedCheckpoint` | `KronosWeights`: two `IModelWeights` and the context limit; `KronosMini.Instance` is one |
+| `EmbeddedWeights`, abstract | concrete, its members now constructor arguments |
+| TimesFM `MaxBatchPerPass`, entries | `MaxRowsPerPass`, variates |
+| `new TimesFmForecaster(model, config, device)`, `new T0Forecaster(…)` | without the config, which the model holds |
+| `TimesFmModel.Load(dir, …)`, `T0Model.Load(dir, …)` | `Load(new DirectoryWeights(dir), …)` |
+| `T0Model.Load(config, stream, …)` | `Load` of your own `IModelWeights` |
+| `TimesFmConfig.Load(path)`, `T0Config.Load(path)` | `Parse(json)` |
+| `T0Forecaster.MaxHorizon`, a constant | a property |
+| Kronos `Infer`, `InferBatch` | `ForecastBatch`, or `SamplePaths` for the share of rising paths and the like |
+| Kronos `InferPath`, `RolloutAggregator` | `SamplePaths`: every rollout, to reduce as you like |
+| `rollouts`, `greedy`, `temperature`, `topP`, `batch` | properties; `Temperature = 0` is greedy |
+| `OutputCount`, `PathLength`, `KronosForecaster.Channels` | `BatchOutputLength`, `BarSeries.Channels` |
+| `KronosSeries` | `BarSeries` |
+| `KronosSeries.SeriesKey` | none: `SamplingSeeds.PerSeries` tells series apart by their last bar, and draws anew |
+| `KronosModel.FromCheckpoint(ICheckpoint)`, the tokenizer's too | of `IModelWeights` |
 
 ### Tsfm.Forecasting.Kronos
 
-- Kronos decodes through a key-value cache. A window's context is run once and shared by its
+- Kronos decodes through a key-value cache. A series' context is run once and shared by its
   rollouts, and each further bar costs one bar rather than the whole sequence: with 30
   rollouts about 40 times faster one bar ahead and 100 times eight ahead for Kronos-small on
-  Metal, and 30 to 60 times for Kronos-mini on CPU.
-- `KronosForecaster.KeyValueCache`, on by default. Off, the decode is that of 0.2.0, bit for
-  bit, and is what the parity harness checks. On and off agree to float32 rounding: with the
-  same draws about one sampled token in 20,000 differs, and its path from there on.
-- Recomputing frees each step's tensors as it goes; it used to hold every step's logits until
-  the end of the batch.
+  Metal, and 30 to 60 times for Kronos-mini on CPU. It agrees with 0.2.0 to float32 rounding:
+  with the same draws about one sampled token in 20,000 differs, and its path from there on.
+- `BarSeries.FutureTimeMs` takes the close times of the bars to forecast, as the reference's
+  `y_timestamp`. Without it a series that is not evenly spaced is refused beyond one bar ahead;
+  its first interval used to be taken for all of them.
+- Quantiles are read off the sampled paths, at any levels.
+- A negative or NaN temperature or nucleus cutoff is refused. It used to leave no token a
+  probability, and to forecast all the same.
 - Tests cover every step's logits against the full pass on tiny random-init models, so they
   bite in CI without weights, and whole paths on Kronos-mini.
-- `futureTimeMs:` on `Infer` and `InferPath`, and `KronosSeries.FutureTimeMs`: the close times
-  of the forecast bars, as the reference's `y_timestamp`, for markets that close. Left out,
-  they are spaced by the series' first interval, as before.
+
+### Tsfm.Forecasting.TimesFm
+
+- A context of any length is accepted: it is left-padded onto the patch grid and the padding
+  masked, as in the reference. One beyond the reference's 15,360 steps is refused. Nothing need
+  follow the context unless a series is known into the future.
+- Values known past the horizon are ignored, as t0 and Timestral do. They used to be read up to
+  the end of what was supplied, and moved the forecast.
+
+### Testing
+
+- `Tsfm.Forecasting.Tests` holds every model to the shared interfaces, on random-init models.
 
 ## 0.2.0
 

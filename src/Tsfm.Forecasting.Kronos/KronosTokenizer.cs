@@ -143,12 +143,12 @@ public sealed class KronosTokenizerEncoder : nn.Module<Tensor, (Tensor s1, Tenso
         for (var i = 0; i < decoder.Count; i++) decoder[i].Load(st, $"decoder.{i}");
     }
 
-    public static KronosTokenizerEncoder FromCheckpoint(ICheckpoint checkpoint, Device device)
+    public static KronosTokenizerEncoder FromCheckpoint(IModelWeights weights, Device device)
     {
-        var cfg = System.Text.Json.JsonDocument.Parse(checkpoint.TokenizerConfigJson).RootElement;
+        var cfg = System.Text.Json.JsonDocument.Parse(weights.ModelConfigJson).RootElement;
         long G(string k) => cfg.GetProperty(k).GetInt64();
-        using var stream = checkpoint.OpenTokenizer();
-        var st = Safetensors.Load(stream, $"{checkpoint.Name}/tokenizer");
+        using var stream = weights.OpenModel();
+        var st = Safetensors.Load(stream, weights.Name);
 
         // Count blocks from the tensor names; config's n_enc_layers includes a stage the
         // reference does not materialise.

@@ -8,11 +8,11 @@ namespace Tsfm.Forecasting.Kronos.Tests;
 
 /// <summary>
 /// The times of the forecast bars, on tiny random-init models and weekday bars. Draws depend on the
-/// anchor bar alone, so two calls that differ only in those times differ only through them.
+/// last bar's time alone, so two calls that differ only in later ones differ only through them.
 /// </summary>
 public class FutureTimeTests : IDisposable
 {
-    private const int Context = 20, Bars = 24, Horizon = 6, Rollouts = 8, Channels = KronosForecaster.Channels;
+    private const int Context = 20, Bars = 24, Horizon = 6, Rollouts = 8, Channels = BarSeries.Channels;
     private const long Day = 86_400_000;
 
     private readonly KronosForecaster _forecaster = Tiny();
@@ -35,7 +35,7 @@ public class FutureTimeTests : IDisposable
         var tokenizer = new KronosTokenizerEncoder(dIn: 6, dModel: 32, nHeads: 4, ffDim: 48, nEncLayers: 3, 4, 5);
         model.eval();
         tokenizer.eval();
-        return new KronosForecaster(tokenizer, model, new Device("cpu")) { MaxContext = 64 };
+        return new KronosForecaster(tokenizer, model, 64, new Device("cpu")) { Rollouts = Rollouts, MaxRowsPerPass = 2 };
     }
 
     /// <summary>Monday to Friday from Monday 2 March 2026, 21:00 UTC.</summary>
@@ -45,14 +45,15 @@ public class FutureTimeTests : IDisposable
         return [.. Enumerable.Range(0, count).Select(i => monday + (i / 5 * 7 + i % 5) * Day)];
     }
 
-    /// <summary>One path per window along the series.</summary>
-    private float[] Slide(long[] times, long[] future)
+    /// <summary>The bars up to <paramref name="end"/>, then the times given.</summary>
+    private BarSeries Window(int end, ReadOnlyMemory<long> times, ReadOnlyMemory<long> future)
+        => new(_ohlcva.AsMemory((end - Context) * Channels, Context * Channels), times.Slice(end - Context, Context), future);
+
+    private float[] Paths(params BarSeries[] bars)
     {
-        var rows = KronosForecaster.OutputCount(Bars, Context);
-        var path = new float[KronosForecaster.PathLength(Bars, Context, Horizon)];
-        Assert.True(_forecaster.InferPath(_ohlcva, times, new float[rows], new int[rows], default, path,
-            Context, Horizon, Rollouts, greedy: false, 1f, 1f, batch: 2, futureTimeMs: future));
-        return path;
+        var paths = new float[bars.Length * Rollouts * Horizon * Channels];
+        _forecaster.SamplePaths(bars, Horizon, paths);
+        return paths;
     }
 
     private static void Close(ReadOnlySpan<float> expected, ReadOnlySpan<float> actual)
@@ -66,11 +67,11 @@ public class FutureTimeTests : IDisposable
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void WithoutTimesBarsAreSpacedByTheFirstInterval(bool cached)
+    public void WithoutTimesBarsGoOnAtTheSeriesInterval(bool cached)
     {
         _forecaster.KeyValueCache = cached;
         long[] daily = [.. Enumerable.Range(0, Bars + Horizon).Select(i => _weekdays[0] + i * Day)];
-        Assert.Equal(Slide(daily[..Bars], []), Slide(daily[..Bars], daily[Bars..]));
+        Assert.Equal(Paths(Window(Bars, daily, default)), Paths(Window(Bars, daily, daily.AsMemory(Bars))));
     }
 
     [Theory]
@@ -81,45 +82,34 @@ public class FutureTimeTests : IDisposable
         _forecaster.KeyValueCache = cached;
         var last = _weekdays[Bars - 1];
         long[] months = [.. Enumerable.Range(1, Horizon).Select(i => last + i * 37 * Day)];
-        const int row = Horizon * Channels;
-        var (a, b) = (Slide(_weekdays[..Bars], _weekdays[Bars..])[^row..], Slide(_weekdays[..Bars], months)[^row..]);
+        const int path = Horizon * Channels;
+        var (a, b) = (Paths(Window(Bars, _weekdays, _weekdays.AsMemory(Bars))), Paths(Window(Bars, _weekdays, months)));
 
-        Close(a.AsSpan(0, Channels), b.AsSpan(0, Channels));
-        Assert.False(a.AsSpan(Channels).SequenceEqual(b.AsSpan(Channels)), "later steps ignore the times given");
+        for (var r = 0; r < Rollouts; r++) Close(a.AsSpan(r * path, Channels), b.AsSpan(r * path, Channels));
+        Assert.False(a.AsSpan().SequenceEqual(b), "later steps ignore the times given");
     }
 
-    /// <summary>A window inside the series is followed by the series' own bars, and only past its
-    /// end by the times given: the forecast that window would get as a series of its own.</summary>
+    /// <summary>A backtest hands each window the rest of its history. Only the first of those
+    /// times, one per step, may count.</summary>
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void EveryWindowIsFollowedByTheRealBars(bool cached)
+    public void TimesPastTheHorizonAreNotRead(bool cached)
     {
         _forecaster.KeyValueCache = cached;
-        var along = Slide(_weekdays[..Bars], _weekdays[Bars..]);
-
-        KronosSeries[] series = [.. Enumerable.Range(Context, Bars - Context + 1).Select(end =>
-            new KronosSeries(_ohlcva.AsMemory(0, end * Channels), _weekdays.AsMemory(0, end))
-                { FutureTimeMs = _weekdays.AsMemory(end, Horizon) })];
-        var path = new float[series.Length * Horizon * Channels];
-        _forecaster.InferBatch(series, new float[series.Length], new int[series.Length], default, path,
-            Context, Horizon, Rollouts, greedy: false, 1f, 1f, batch: 2);
-
-        Close(along, path);
-        Assert.NotEqual(Slide(_weekdays[..Bars], []), along);
+        var ends = Enumerable.Range(Context, Bars - Context + 1).ToArray();
+        var rest = Paths([.. ends.Select(end => Window(end, _weekdays, _weekdays.AsMemory(end)))]);
+        var exact = ends.Select(end => Paths(Window(end, _weekdays, _weekdays.AsMemory(end, Horizon)))).ToArray();
+        Close([.. exact.SelectMany(p => p)], rest);
     }
 
+    /// <summary>Weekday bars do not say where the next ones fall, so guessing is refused; the
+    /// first bar forecast needs no time of its own.</summary>
     [Fact]
-    public void TimesThatDoNotRunOnAreRefused()
+    public void AnUnevenSeriesNeedsTheTimesThatFollow()
     {
-        var (times, next) = (_weekdays[..Bars], _weekdays[Bars..]);
-        long[][] wrong = [next[1..], [.. next, next[^1] + Day], [times[^1], .. next[1..]], [.. next[..^1], next[^2]]];
-        foreach (var future in wrong)
-        {
-            Assert.Equal("futureTimeMs", Assert.Throws<ArgumentException>(() => Slide(times, future)).ParamName);
-            KronosSeries[] series = [new(_ohlcva, times) { FutureTimeMs = next }, new(_ohlcva, times) { FutureTimeMs = future }];
-            Assert.Contains("series[1]", Assert.Throws<ArgumentException>(() => _forecaster.InferBatch(series,
-                new float[2], new int[2], default, default, Context, Horizon, Rollouts, greedy: true, 1f, 1f)).Message);
-        }
+        var bars = Window(Bars, _weekdays, default);
+        Assert.Contains(nameof(BarSeries.FutureTimeMs), Assert.Throws<ArgumentException>(() => Paths(bars)).Message);
+        _forecaster.SamplePaths([bars], 1, new float[Rollouts * Channels]);
     }
 }

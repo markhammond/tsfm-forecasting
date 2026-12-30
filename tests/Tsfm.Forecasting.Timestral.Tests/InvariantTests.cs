@@ -148,7 +148,7 @@ public class InvariantTests
         Assert.Throws<ArgumentOutOfRangeException>(() => f.ForecastJoint(s, 3, Context, Horizon + 1, Known));
         var tooLong = new float[Tiny.ContextLength + 1];
         Assert.Throws<ArgumentOutOfRangeException>(() => f.ForecastJoint(tooLong, 1, tooLong.Length, 1));
-        Assert.Throws<ArgumentException>(() => f.Forecast(new float[7], 1));
+        Assert.Throws<ArgumentException>(() => f.Forecast(new(new float[7]), 1));
     }
 
     [Fact]

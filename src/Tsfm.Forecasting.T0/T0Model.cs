@@ -22,8 +22,6 @@ public sealed record T0Config(
 {
     public int NumQuantiles => Quantiles.Length;
 
-    public static T0Config Load(string path) => Parse(File.ReadAllText(path));
-
     public static T0Config Parse(string json)
     {
         using var doc = JsonDocument.Parse(json);
@@ -120,28 +118,12 @@ public sealed class T0Model : Module
 
     /// <summary>Bind published weights by their PyTorch names. Every parameter must be
     /// matched: an unbound tensor keeps its random init and still forecasts plausibly.</summary>
-    public static T0Model Load(string checkpointDir, Device device)
+    public static T0Model Load(IModelWeights weights, Device device)
     {
-        // Weights are not packaged, so a missing directory is the likeliest first failure;
-        // say how to get them rather than surfacing a bare FileNotFoundException.
-        foreach (var file in (string[])["config.json", "model.safetensors"])
-            if (!File.Exists(Path.Combine(checkpointDir, file)))
-                throw new FileNotFoundException(
-                    $"{Path.Combine(checkpointDir, file)} not found. t0 weights are not bundled: fetch them with "
-                    + "scripts/fetch-t0-checkpoint.sh, or download config.json and model.safetensors from "
-                    + "https://huggingface.co/theforecastingcompany/t0-alpha (or t0-beta) into that directory.",
-                    Path.Combine(checkpointDir, file));
-
-        var cfg = T0Config.Load(Path.Combine(checkpointDir, "config.json"));
-        using var stream = File.OpenRead(Path.Combine(checkpointDir, "model.safetensors"));
-        return Load(cfg, stream, device, checkpointDir);
-    }
-
-    /// <inheritdoc cref="Load(string, Device)"/>
-    public static T0Model Load(T0Config cfg, Stream weights, Device device, string label = "<stream>")
-    {
+        var cfg = T0Config.Parse(weights.ModelConfigJson);
         var net = new T0Model(cfg);
-        using var st = Safetensors.Load(weights, label);
+        using var stream = weights.OpenModel();
+        using var st = Safetensors.Load(stream, weights.Name);
 
         // The head's levels ride in the checkpoint as a buffer. A config that disagrees with
         // them would label every column wrongly while computing it correctly.
@@ -152,7 +134,7 @@ public sealed class T0Model : Module
             if (stored.Length != cfg.NumQuantiles
                 || stored.Where((l, i) => Math.Abs(l - cfg.Quantiles[i]) > 1e-6).Any())
                 throw new InvalidDataException(
-                    $"{label}: config quantiles [{string.Join(", ", cfg.Quantiles)}] disagree with "
+                    $"{weights.Name}: config quantiles [{string.Join(", ", cfg.Quantiles)}] disagree with "
                     + $"the checkpoint's [{string.Join(", ", stored)}]");
         }
 
@@ -173,9 +155,9 @@ public sealed class T0Model : Module
         }
         if (missing.Count > 0)
             throw new InvalidDataException(
-                $"{missing.Count} parameters absent from {label}, e.g. {string.Join(", ", missing.Take(5))}");
+                $"{missing.Count} parameters absent from {weights.Name}, e.g. {string.Join(", ", missing.Take(5))}");
 
-        Console.Error.WriteLine($"bound {bound} parameters from {label}");
+        Console.Error.WriteLine($"bound {bound} parameters from {weights.Name}");
         net.to(device);
         net.eval();
         return net;

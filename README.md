@@ -13,7 +13,7 @@ NuGet packages:
 
 | Package | Licence | |
 |---|---|---|
-| Tsfm.Forecasting [![NuGet](https://img.shields.io/nuget/v/Tsfm.Forecasting.svg)](https://www.nuget.org/packages/Tsfm.Forecasting) | MIT | safetensors reader, checkpoint abstraction |
+| Tsfm.Forecasting [![NuGet](https://img.shields.io/nuget/v/Tsfm.Forecasting.svg)](https://www.nuget.org/packages/Tsfm.Forecasting) | MIT | the forecaster interfaces, safetensors reader, weights sources |
 | Tsfm.Forecasting.Kronos [![NuGet](https://img.shields.io/nuget/v/Tsfm.Forecasting.Kronos.svg)](https://www.nuget.org/packages/Tsfm.Forecasting.Kronos) | MIT | tokenizer, model, forecaster |
 | Tsfm.Forecasting.Kronos.Weights.Small [![NuGet](https://img.shields.io/nuget/v/Tsfm.Forecasting.Kronos.Weights.Small.svg)](https://www.nuget.org/packages/Tsfm.Forecasting.Kronos.Weights.Small) | MIT | Kronos-small (24.7M) + Tokenizer-base |
 | Tsfm.Forecasting.Kronos.Weights.Mini [![NuGet](https://img.shields.io/nuget/v/Tsfm.Forecasting.Kronos.Weights.Mini.svg)](https://www.nuget.org/packages/Tsfm.Forecasting.Kronos.Weights.Mini) | MIT | Kronos-mini (4.1M) + Tokenizer-2k |
@@ -25,6 +25,11 @@ NuGet packages:
 
 Refer to respective package for license and conditions of use (if any).
 
+Keep the `Tsfm.*` packages on one release version. That is the simplest course rather than a strict
+need: each depends on its parent at that version or later, so a model package also runs on a newer
+`Tsfm.Forecasting`. The exception is a release that changes the interfaces, as 0.3.0 does: a model
+package from before it fails to load, with a `TypeLoadException`.
+
 ## Why this exists
 
 None of these models is a text LLM, so existing .NET inference runtimes cannot load them.
@@ -33,6 +38,63 @@ hierarchical two-subtoken embedding, a dependency-aware cross-attention layer an
 conditional heads. GGUF has no representation for any of that, which rules out
 llama.cpp-based runtimes; the alternatives that *do* reach Apple's GPU load GGUF only.
 The architectures had to be ported.
+
+## One call for every model
+
+Every forecaster implements `IBarForecaster`: quantiles of the close's cumulative return, from
+a series of bars.
+
+```csharp
+using Tsfm.Forecasting;
+
+var bars = new BarSeries(
+    ohlcva,          // row-major [L x 6]: open, high, low, close, volume, amount
+    barTimeMs,       // [L] close times, Unix ms; optional unless the model ReadsBarTimes
+    futureTimeMs);   // close times of the bars to come, for a market that closes
+
+double[,] q = forecaster.Forecast(bars, horizon: 5);   // [step, quantile]; Quantiles names the columns
+```
+
+| | Kronos | TimesFM | t0 | Timestral |
+|---|---|---|---|---|
+| `MaxContext` | 512; mini 2,048 | 15,360 | none | 32,768 |
+| `MaxHorizon` | none | 64 | 1,024 | 1,024 |
+| `ReadsBarTimes` | yes | no | no | no |
+| NaN, a missing value | refused | refused | masked | masked |
+| an infinite value | refused | refused | refused | refused |
+| `Quantiles` | any levels, off sampled paths | 9 | 5 or 21 | 21 |
+| `IQuantileForecaster` | no | yes | yes | yes |
+
+What a model cannot do it refuses; nothing is cut or filled in silently. `IQuantileForecaster`
+adds a second call, for any series rather than bars: `ForecastJoint` forecasts one of several
+related series, some of which may be known into the future.
+
+### Supplying fewer than six channels
+
+All six channels are read, so an absent one is **filled, not ignored** — whatever you supply is
+read as data. There are no `ohlc`/`ohlcv` overloads, because choosing the filler is a modelling
+decision and belongs at the call site. These are the fills Kronos's reference uses:
+
+| You have | volume | amount |
+|---|---|---|
+| OHLC | `0` | `0` |
+| OHLCV | as given | `volume * mean(open, high, low, close)` |
+| OHLCVA | as given | as given |
+
+Note the mean of all four prices, not the close.
+
+### Markets that close
+
+Kronos reads the time of every bar, a forecast bar's too once it goes on to the next. Without
+`FutureTimeMs` the bars to come are taken to keep the series' own interval. Stock bars have
+none: daily ones skip weekends. Guessing would put forecast bars on days the market is closed,
+so an unevenly spaced series is refused until you pass the real close times, the reference's
+`y_timestamp`. Pass them for any market that closes: a window within one session looks even. One
+bar ahead they are not read, and not needed.
+
+The other models see the order of the bars and nothing of their dates, so times change nothing.
+Pass trading days one after another, and where the calendar matters say so with a covariate
+known into the future, such as the day of the week.
 
 ## Kronos — batteries included
 
@@ -43,62 +105,28 @@ dotnet add package TorchSharp-cpu                          # or a CUDA backend
 ```
 
 ```csharp
+using Tsfm.Forecasting;
 using Tsfm.Forecasting.Kronos;
 using Tsfm.Forecasting.Kronos.Weights;
 using static TorchSharp.torch;
 
-using var forecaster = KronosForecaster.Load(KronosSmall.Instance, new Device("mps"));
+using var kronos = KronosForecaster.Load(KronosSmall.Instance, new Device("mps"));
+double[,] q = kronos.Forecast(bars, horizon: 5);               // deciles, off 30 sampled paths
 
-var rows = KronosForecaster.OutputCount(barCount, contextBars: 384);
-Span<float> lean = new float[rows];
-Span<int>   upCount = new int[rows];
-
-forecaster.Infer(
-    ohlcva,          // row-major [L x 6]: open, high, low, close, volume, amount
-    barTimeMs,       // [L] Unix ms, one per bar
-    lean, upCount, dispersion: default,
-    contextBars: 384, horizon: 1, rollouts: 30,
-    greedy: false, temperature: 1f, topP: 1f);
+var paths = new float[kronos.Rollouts * 5 * BarSeries.Channels];
+kronos.SamplePaths([bars], 5, paths);                          // [rollout][step][channel], in price units
 ```
 
-### Supplying fewer than six channels
-
-The model always reads six channels and has no mask, so an absent one is **filled, not
-ignored** — whatever you supply is read as data. There is a single entry point rather
-than `ohlc`/`ohlcv` overloads, because choosing the filler is a modelling decision and
-belongs at the call site. These are the fills the reference implementation uses:
-
-| You have | volume | amount |
-|---|---|---|
-| OHLC | `0` | `0` |
-| OHLCV | as given | `volume * mean(open, high, low, close)` |
-| OHLCVA | as given | as given |
-
-Note the mean of all four prices, not the close. The reference rejects NaN in any of the
-six rather than treating it as absent, so fill explicitly.
+Kronos was not trained on quantiles. It samples ways the series might go on, and quantiles are
+read off those: set any levels in `Quantiles`, and in `Rollouts` how many paths settle them. On
+Kronos-mini the 10% and 90% quantiles were off by up to 14% of the distance between them with
+30 paths, 9% with 100 and 6% with 300. `Temperature` and `TopP` shape the sampling. `SamplePaths`
+hands over the paths for whatever quantiles of the close do not say, such as the chance of
+touching a level on the way.
 
 Checkpoints are embedded as assembly resources, so nothing resolves through
 configuration or the filesystem — which is what lets this sit behind a consumer
-forbidden from reading its environment. Buffers are caller-supplied and sized from
-`OutputCount`; a mismatch throws with the expected count rather than silently
-misaligning every row.
-
-### Markets that close
-
-By default forecast bars are spaced by the first interval of the series, which suits a market
-that never closes. On daily stock bars it puts them on weekends, and three days apart when the
-series starts on a Friday. Pass the real close times instead, as the reference's `y_timestamp`:
-
-```csharp
-forecaster.InferPath(ohlcva, barTimeMs, lean, upCount, dispersion: default, path,
-    contextBars: 384, horizon: 5, rollouts: 30, greedy: false, temperature: 1f, topP: 1f,
-    futureTimeMs: nextFiveCloses);                       // one per step
-
-KronosSeries[] series = [new(ohlcva, barTimeMs) { FutureTimeMs = nextFiveCloses }];   // InferBatch
-```
-
-A window that ends before the series does takes the times of the bars that follow it. The model
-reads a forecast bar's time only when it goes on to the next, so one bar ahead nothing changes.
+forbidden from reading its environment.
 
 ## TimesFM — bring your own weights
 
@@ -115,16 +143,21 @@ dotnet add package TorchSharp-cpu
 ```
 
 ```csharp
+using Tsfm.Forecasting;
 using Tsfm.Forecasting.TimesFm;
 
-var forecaster = TimesFmForecaster.Load("checkpoints/timesfm-3.0-pytorch", new Device("mps"));
-double[,] q = forecaster.Forecast(ohlcva, horizon: 4);   // [step, quantile]
+using var forecaster = TimesFmForecaster.Load("checkpoints/timesfm-3.0-pytorch", new Device("mps"));
+double[,] q = forecaster.Forecast(bars, horizon: 4);   // [step, quantile]
 ```
 
 One forward pass yields 64 steps at all nine quantiles, so a full predictive interval
 costs no more than a point forecast. Every OHLCVA channel is supplied as a variate and
 marked a target: preprocessing masks future covariate slots only for target variates, so
 a channel left non-target would be handed its own future values.
+
+Not ported, and so different from the reference forecaster: it fits a line to a strongly
+trending context and forecasts what is left (`use_linear_detrending` in the checkpoint's
+config), interpolates missing values, and goes past 64 steps by stitching.
 
 ## t0 — open weights, fetched
 
@@ -184,25 +217,23 @@ a cache, and a missing file fails at `Load` with these instructions in the messa
 ### Use
 
 ```csharp
+using Tsfm.Forecasting;
 using Tsfm.Forecasting.T0;
 
-var t0 = T0Forecaster.Load("checkpoints/t0-beta", new Device("mps"));
+using var t0 = T0Forecaster.Load("checkpoints/t0-beta", new Device("mps"));
 
-// Same shape as TimesFM: variate-major series, known-future flags, target index.
+// Variate-major series, known-future flags, target index.
 double[,] q = t0.ForecastJoint(series, variates: 3, contextBars: 512, horizon: 24,
                                knownFuture: [false, true, true]);   // [step, quantile]
-double[,] r = t0.Forecast(ohlcva, horizon: 4);                      // forward returns
+double[,] r = t0.Forecast(bars, horizon: 4);                        // the close's returns
 ```
 
-Both forecasters implement `IQuantileForecaster`, so one call site drives either;
-`Quantiles` names the columns, whose count differs per checkpoint. `samples/GroceryCovariates`
-runs on either (`-- t0-beta`). Both also batch; see [Batching](#batching).
+One `IQuantileForecaster` call site drives t0, TimesFM or Timestral, on the same layout:
+`samples/GroceryCovariates` runs on any of them (`-- t0-beta`).
 
 What differs from TimesFM:
 
-- **Any context length.** The context is left-padded onto the 32-step patch grid and the
-  padding masked, so nothing need fill whole patches. No ceiling is imposed; the reference
-  evaluates at 8192.
+- **No ceiling on the context.** None is imposed; the reference evaluates at 8192.
 - **Up to 1024 steps per pass.** Every horizon patch is decoded at once. The reference
   continues past 1024 by an autoregressive rollout over quantile paths, which is not ported.
 - **Information flows from covariates to targets, never back.** In variate attention a
@@ -236,10 +267,11 @@ dotnet add package TorchSharp-cpu
 ```
 
 ```csharp
+using Tsfm.Forecasting;
 using Tsfm.Forecasting.Timestral;
 using Tsfm.Forecasting.Timestral.Weights;
 
-var ts = TimestralForecaster.Load(Timestral28M.Instance, new Device("cpu"));
+using var ts = TimestralForecaster.Load(Timestral28M.Instance, new Device("cpu"));
 double[,] q = ts.ForecastJoint(series, variates: 3, contextBars: 2048, horizon: 96,
                                knownFuture: [false, true, true]);    // [step, 21 quantiles]
 ```
@@ -277,51 +309,58 @@ block-by-block continuation past 1,024 steps.
 
 ## Batching
 
-Each forecaster has a batch form of its single call. Entries share a horizon and nothing
-else — they never attend to one another — so a batched result equals the single call's to
+`ForecastBatch` and `ForecastJointBatch` take many entries at once. Entries share a horizon and
+nothing else — they never attend to one another — so a batched result equals the single call's to
 float32 rounding. Not bit for bit in general: whether a matmul over more rows reproduces
 one over fewer is up to the BLAS, and macOS's does not. For Kronos, whose sampling picks
 tokens by comparing a uniform against a CDF, a last-bit difference can in principle flip a
 token, so batch invariance there is exact only where the backend is. What batching buys is fewer,
 larger forward passes: one per anchor is the dominant cost of a backtest.
 
-| | Single | Batch | What shares a pass |
-|---|---|---|---|
-| t0 | `ForecastJoint`, `Forecast` | `ForecastJointBatch`, `ForecastBatch` | any entries, up to `MaxRowsPerPass` series; shorter contexts are left-padded and masked |
-| TimesFM | `ForecastJoint`, `Forecast` | `ForecastJointBatch`, `ForecastBatch` | entries of one shape (variates, length, context), up to `MaxBatchPerPass` |
-| Timestral | `ForecastJoint`, `Forecast` | `ForecastJointBatch`, `ForecastBatch` | as t0, up to `MaxRowsPerPass` rows; the mirrored half of symmetric averaging counts |
-| Kronos | `Infer`, `InferPath` (windows along one series) | `InferBatch` (final window of many series) | `batch` windows × `rollouts` |
+| | What shares a pass | `MaxRowsPerPass` counts |
+|---|---|---|
+| Kronos | series of one length | series, whatever the number of rollouts: 8 |
+| TimesFM | entries of one shape: variates, and patches of context and of future | variates: 384, or 64 windows of bars |
+| t0 | any entries; shorter contexts are left-padded and masked | variates: 256 |
+| Timestral | as t0 | variates, twice over under symmetric averaging: 64 |
 
-The t0, Timestral and TimesFM batches are on `IQuantileForecaster`, take `JointSeries` entries (or
-OHLCVA windows) as `ReadOnlyMemory`, and write `[entry][step][quantile]` into a span sized
-by `BatchOutputLength`. Anchors along one history are slices of one array, so building a
-backtest batch copies nothing:
+Results are written `[entry][step][quantile]` into a span sized by `BatchOutputLength`; a wrong
+size throws rather than silently misaligning every entry. Anchors along one history are slices
+of one array, so building a backtest batch copies nothing:
 
 ```csharp
-var windows = anchors.Select(a => history.AsMemory((a - context + 1) * 6, context * 6)).ToArray();
+var windows = Array.ConvertAll(anchors, a => new BarSeries(
+    history.AsMemory((a - context + 1) * 6, context * 6),
+    times.AsMemory(a - context + 1, context),
+    times.AsMemory(a + 1)));                      // the first `horizon` are read
 var returns = new double[forecaster.BatchOutputLength(windows.Length, horizon)];
 forecaster.ForecastBatch(windows, horizon, returns);
 ```
 
-**Batching and rollouts.** The batch axis holds independent series; rollouts are samples
-*within* one series. Kronos flattens both into one tensor batch of `series × rollouts`
-rows, and a `RolloutAggregator` reduces only across the rollouts of one series, at one step
-and channel — never across series. So the two compose without interaction, except in cost:
-memory scales with the product, which is why Kronos's `batch` counts windows and leaves
-rows to be `batch * rollouts`. Its cache holds `batch * (context + rollouts * horizon)`
-bars. Sampling is seeded per window from its anchor bar, so
-results do not depend on how windows were grouped into passes. By default two instruments
-anchored on the same bar therefore draw the same uniforms — common random numbers, which
+**Several targets of one context cost one pass.** The models forecast every variate anyway, and
+`TargetVariate` only picks one to hand back. Entries that differ in nothing else share the pass
+if they hold the same memory:
+
+```csharp
+var one = new JointSeries(series, Variates: 6, ContextBars: 512);
+JointSeries[] every = [.. Enumerable.Range(0, 6).Select(v => one with { TargetVariate = v })];
+```
+
+Six targets take 2 to 6% longer than one. Each from an array of its own, they take 3.5 to 4
+times as long.
+
+**Rollouts are not a batch.** They are samples *within* one series, and quantiles are taken only
+across those. They cost memory all the same: Kronos's cache holds
+`MaxRowsPerPass * (context + rollouts * horizon)` bars. Sampling is seeded per series, so results
+do not depend on how series were grouped into passes. By default two instruments
+that end on the same bar therefore draw the same uniforms — common random numbers, which
 make cross-sectional comparisons less noisy but leave their errors correlated. That is a
-host policy, `KronosForecaster.Seed`: `SamplingSeeds.PerSeries` gives each
-`KronosSeries.SeriesKey` its own stream, and `SamplingSeeds.Salted` derives a fresh,
-reproducible run from either.
-TimesFM, t0 and Timestral emit quantiles directly, with no rollouts and nothing to
-aggregate. Timestral's symmetric averaging is the nearest thing: the input and its negation
-travel as two groups of one pass, and are combined per series afterwards. t0's
-upstream continuation past 1024 steps (not ported) would be the same pattern again: each
-requested quantile becomes a path, paths are folded into the batch as extra groups, and
-they are reduced per series to quantiles.
+host policy, `KronosForecaster.Seed`: `SamplingSeeds.PerSeries` gives each series its own stream,
+and `SamplingSeeds.Salted` derives a fresh, reproducible run from either.
+
+**Nothing is carried from one call to the next.** Live, one bar at a time, each call runs its
+context again. Every model normalises its input by the context's own statistics, so a window
+moved on by a bar is a new input, not the last one with a bar added.
 
 ## Choose your own backend
 
@@ -355,9 +394,13 @@ one bar ahead and 100 times faster eight ahead; Kronos-mini on CPU gains 30 to 6
 The recursion is the reference's but the arithmetic is not, so results agree to float32
 rounding: about one sampled token in 20,000 falls the other side of a CDF boundary, and that
 path goes its own way from there. Recomputing one row at a time instead of in a batch does as
-much on Metal. Set `KeyValueCache = false` for the reference's own arithmetic, one full pass
-per step and rollout. Parity is checked on that path, and the cache against it. The other
-models emit their whole horizon in one pass and need no cache.
+much on Metal. Parity is checked on the reference's own arithmetic, one full pass per step and
+rollout, and the cache against that. The other models forecast the whole horizon in one pass, so
+they have no steps to cache between.
+
+**Kronos needs room for its horizon.** Past `MaxContext` bars, context and horizon together, the
+reference drops its oldest bar at every step. This port keeps them all, cached or not, and the two
+drift apart the further ahead they go. Where that matters, pass a context shorter by the horizon.
 
 ## Parity
 
@@ -436,7 +479,7 @@ dotnet run --project tests/Tsfm.Forecasting.Timestral.Parity -c Release -- Times
 
 Fetches the checkpoints the weights packages embed, packs every package at the version in
 `Directory.Build.props` into `artifacts/`, verifies licences and payloads, and prints the
-order to upload in: each package depends on the exact version of its parent, so parents
+order to upload in: each package depends on its parent at the same version or later, so parents
 must be on nuget.org, and indexed, before their dependants. Nothing is pushed.
 
 ## Attribution

@@ -223,8 +223,14 @@ public sealed class Transformer : Module
     {
         using var s = NewDisposeScope();
         var (cos, sin) = _rope.Tables(positions);
-        foreach (var layer in layers) x = layer.Forward(x, timeMask, variateMask, cos, sin, encLen);
-        return out_norm.forward(x).MoveToOuterDisposeScope();
+        var h = x;
+        foreach (var layer in layers)
+        {
+            var next = layer.Forward(h, timeMask, variateMask, cos, sin, encLen);
+            if (!ReferenceEquals(h, x)) h.Dispose();     // spent, and as large as the pass itself
+            h = next;
+        }
+        return out_norm.forward(h).MoveToOuterDisposeScope();
     }
 }
 

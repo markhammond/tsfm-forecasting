@@ -7,10 +7,9 @@ using static TorchSharp.torch;
 namespace Tsfm.Forecasting.Kronos.IntegrationTests;
 
 /// <summary>
-/// <see cref="KronosForecaster.InferBatch"/> against the single-series path it batches.
-/// Sampling is seeded by each window's anchor bar, so a sampled batch draws exactly the
-/// uniforms its single-series rows do, and reproduces them to float32 rounding — not merely
-/// in distribution.
+/// Batched calls against each series alone. Sampling is seeded by each series, so a sampled
+/// batch draws exactly the uniforms its entries do on their own, and reproduces them to float32
+/// rounding — not merely in distribution.
 /// </summary>
 public class BatchTests : IDisposable
 {
@@ -22,96 +21,67 @@ public class BatchTests : IDisposable
         => Assert.True(Math.Abs(expected - actual) <= rel * Math.Max(1.0, Math.Abs(expected)),
             $"expected {expected:R}, got {actual:R}");
 
-    private const int Context = 64, Horizon = 3, Rollouts = 5;
+    private const int Horizon = 3, Rollouts = 5, Block = Rollouts * Horizon * 6;
 
-    private readonly KronosForecaster _forecaster =
-        KronosForecaster.Load(KronosMini.Instance, new Device("cpu"));
+    private readonly KronosForecaster _forecaster = KronosForecaster.Load(KronosMini.Instance, new Device("cpu"));
+
+    public BatchTests() => (_forecaster.Rollouts, _forecaster.TopP, _forecaster.MaxRowsPerPass) = (Rollouts, 0.9f, 2);
 
     public void Dispose() => _forecaster.Dispose();
 
-    [Fact]
-    public void EachRowEqualsTheLastRowOfItsSeriesAlone()
+    private float[] Paths(params BarSeries[] bars)
     {
-        // Three instruments of different lengths and levels, on different bar grids.
-        KronosSeries[] series = [Synthetic(70, 100f, 0), Synthetic(64, 2500f, 7), Synthetic(90, 0.8f, 3)];
-        var n = series.Length;
-        var (lean, up, disp) = (new float[n], new int[n], new float[n]);
-        var path = new float[n * Horizon * 6];
+        var paths = new float[bars.Length * Block];
+        _forecaster.SamplePaths(bars, Horizon, paths);
+        return paths;
+    }
 
-        _forecaster.InferBatch(series, lean, up, disp, path, Context, Horizon, Rollouts,
-            greedy: false, 1f, 0.9f, batch: 2);
+    [Fact]
+    public void EachEntryEqualsItsSeriesAlone()
+    {
+        // Instruments of different lengths and levels, on different bar grids.
+        BarSeries[] bars = [Synthetic(70, 100f, 0), Synthetic(64, 2500f, 7), Synthetic(90, 0.8f, 3), Synthetic(70, 9f, 5)];
+        var paths = Paths(bars);
+        var returns = new double[_forecaster.BatchOutputLength(bars.Length, Horizon)];
+        _forecaster.ForecastBatch(bars, Horizon, returns);
 
-        for (var i = 0; i < n; i++)
+        for (var i = 0; i < bars.Length; i++)
         {
-            var bars = series[i].BarTimeMs.Length;
-            var rows = KronosForecaster.OutputCount(bars, Context);
-            var (l, u, d) = (new float[rows], new int[rows], new float[rows]);
-            var p = new float[KronosForecaster.PathLength(bars, Context, Horizon)];
-            _forecaster.InferPath(series[i].Ohlcva.Span, series[i].BarTimeMs.Span, l, u, d, p,
-                Context, Horizon, Rollouts, greedy: false, 1f, 0.9f);
-
             // Same draws, same tokens: what differs between pass shapes is matmul rounding.
-            Close(l[^1], lean[i]);
-            Assert.Equal(u[^1], up[i]);
-            Close(d[^1], disp[i]);
-            for (var j = 0; j < Horizon * 6; j++) Close(p[p.Length - Horizon * 6 + j], path[i * Horizon * 6 + j]);
+            var alone = Paths(bars[i]);
+            for (var j = 0; j < Block; j++) Close(alone[j], paths[i * Block + j]);
+
+            var single = _forecaster.Forecast(bars[i], Horizon);
+            for (var h = 0; h < Horizon; h++)
+            for (var q = 0; q < 9; q++) Close(single[h, q], returns[(i * Horizon + h) * 9 + q]);
         }
     }
 
-    /// <summary>Two instruments with identical bars on the same grid: the default policy
-    /// draws the same uniforms for both, PerSeries draws independently, and either way a
-    /// batched row still equals its single-series call with the same key.</summary>
+    /// <summary>One instrument and the same at twice the price. The model reads a normalised
+    /// window, so with the same draws the second is the first doubled, and only then.</summary>
     [Fact]
     public void SeedPolicyDecidesWhetherSeriesShareDraws()
     {
-        var a = Synthetic(70, 100f, 0) with { SeriesKey = 11 };
-        var b = a with { SeriesKey = 22 };
-        float[] Leans(SamplingSeed seed)
+        var (a, b) = (Synthetic(70, 100f, 0), Synthetic(70, 200f, 0));
+        bool Shared(SamplingSeed seed)
         {
             _forecaster.Seed = seed;
-            var lean = new float[2];
-            var path = new float[2 * Horizon * 6];
-            _forecaster.InferBatch([a, b], lean, new int[2], default, path, Context, Horizon, Rollouts,
-                greedy: false, 1f, 1f);
-            return [path[3], path[Horizon * 6 + 3]];       // first step's close, each series
+            var paths = Paths(a, b);
+            var close = Enumerable.Range(0, Rollouts * Horizon).Select(i => i * 6 + 3).ToArray();
+            var same = close.All(i => Math.Abs(paths[Block + i] / paths[i] - 2f) < 1e-4);
+
+            // Batch invariance holds under the policy: B alone reproduces its entry.
+            var alone = Paths(b);
+            foreach (var i in close) Close(alone[i], paths[Block + i]);
+            return same;
         }
 
-        try
-        {
-            var common = Leans(SamplingSeeds.AnchorTime);
-            Assert.Equal(common[0], common[1]);
-
-            var independent = Leans(SamplingSeeds.PerSeries);
-            Assert.NotEqual(independent[0], independent[1]);
-
-            // Batch invariance holds under the policy: B alone, keyed 22, reproduces its row.
-            var bars = b.BarTimeMs.Length;
-            var rows = KronosForecaster.OutputCount(bars, Context);
-            var p = new float[KronosForecaster.PathLength(bars, Context, Horizon)];
-            _forecaster.InferPath(b.Ohlcva.Span, b.BarTimeMs.Span, new float[rows], new int[rows], default, p,
-                Context, Horizon, Rollouts, greedy: false, 1f, 1f, seriesKey: 22);
-            Close(independent[1], p[p.Length - Horizon * 6 + 3]);
-
-            var salted = Leans(SamplingSeeds.Salted(SamplingSeeds.AnchorTime, 1));
-            Assert.Equal(salted[0], salted[1]);
-            Assert.NotEqual(common[0], salted[0]);
-        }
-        finally
-        {
-            _forecaster.Seed = SamplingSeeds.AnchorTime;
-        }
+        Assert.True(Shared(SamplingSeeds.AnchorTime));
+        Assert.False(Shared(SamplingSeeds.PerSeries));
+        Assert.True(Shared(SamplingSeeds.Salted(SamplingSeeds.AnchorTime, 1)));
     }
 
-    [Fact]
-    public void TooShortASeriesIsRefused()
-    {
-        KronosSeries[] series = [Synthetic(Context - 1, 100f, 0)];
-        var ex = Assert.Throws<ArgumentException>(() => _forecaster.InferBatch(series,
-            new float[1], new int[1], default, default, Context, Horizon, Rollouts, greedy: true, 1f, 1f));
-        Assert.Contains("series[0]", ex.Message);
-    }
-
-    private static KronosSeries Synthetic(int bars, float level, int offsetBars)
+    private static BarSeries Synthetic(int bars, float level, int offsetBars)
     {
         var ohlcva = new float[bars * 6];
         var times = new long[bars];
@@ -127,6 +97,6 @@ public class BatchTests : IDisposable
             ohlcva[i * 6 + 5] = ohlcva[i * 6 + 4] * mid;
             times[i] = t0 + (i + offsetBars) * 300_000L;
         }
-        return new KronosSeries(ohlcva, times);
+        return new BarSeries(ohlcva, times);
     }
 }

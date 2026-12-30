@@ -1,18 +1,17 @@
-// Projects a candle path from OHLC history, which is the question the library's span-based
-// API answers least obviously. Mirrors prediction_example.py in the upstream repository.
+// Projects candles from OHLC history. Mirrors prediction_example.py in the upstream repository.
 //
 //   dotnet run --project samples/CandleForecast
 
 using TorchSharp;
 
+using Tsfm.Forecasting;
 using Tsfm.Forecasting.Kronos;
 using Tsfm.Forecasting.Kronos.Weights;
 
 using static TorchSharp.torch;
 
-// Lookback matches the upstream example; the checkpoint states its own ceiling, so no
-// context length is hard-coded here.
-const int lookback = 400, horizon = 12, rollouts = 30;
+// Lookback matches the upstream example.
+const int lookback = 400, horizon = 12;
 
 // A caller's own candle type, to show the conversion rather than assume a layout.
 var history = BuildHistory(lookback);
@@ -21,60 +20,50 @@ Device device;
 try { device = new Device(DeviceType.MPS); using (ones(1).to(device)) { } }
 catch { device = new Device(DeviceType.CPU); }
 
-var checkpoint = KronosMini.Instance;
-var context = Math.Min(history.Count, checkpoint.MaxContext);
+using var forecaster = KronosForecaster.Load(KronosMini.Instance, device);
 
-using var forecaster = KronosForecaster.Load(checkpoint, device);
+// The checkpoint states its own ceiling, so no context length is hard-coded here.
+var context = history.TakeLast(forecaster.MaxContext).ToArray();
 Console.WriteLine($"{forecaster.CheckpointName} on {device.type}, "
-                  + $"{context} of {checkpoint.MaxContext} context bars\n");
+                  + $"{context.Length} of {forecaster.MaxContext} context bars\n");
 
-var ohlcva = new float[history.Count * KronosForecaster.Channels];
-var timeMs = new long[history.Count];
-for (var i = 0; i < history.Count; i++)
+var ohlcva = new float[context.Length * BarSeries.Channels];
+var timeMs = new long[context.Length];
+for (var i = 0; i < context.Length; i++)
 {
-    var c = history[i];
-    WriteBar(ohlcva, timeMs, i,
-        open: c.Open, high: c.High, low: c.Low, close: c.Close, volume: c.Volume,
-        amount: c.Volume * (c.Open + c.High + c.Low + c.Close) / 4f,
-        closeTimeMs: c.CloseTime.ToUnixTimeMilliseconds());
+    var c = context[i];
+    float[] bar = [c.Open, c.High, c.Low, c.Close, c.Volume, c.Volume * (c.Open + c.High + c.Low + c.Close) / 4f];
+    bar.CopyTo(ohlcva, i * BarSeries.Channels);
+    timeMs[i] = c.CloseTime.ToUnixTimeMilliseconds();
 }
+var bars = new BarSeries(ohlcva, timeMs);
 
-var rows = KronosForecaster.OutputCount(history.Count, context);   // 1
-var lean = new float[rows];
-var upCount = new int[rows];
-var path = new float[KronosForecaster.PathLength(history.Count, context, horizon)];
+// Any model answers this call: quantiles of the close's return.
+var last = context[^1];
+var q = forecaster.Forecast(bars, horizon);
+Console.WriteLine($"close in {horizon} bars: {q[horizon - 1, 0]:+0.00%;-0.00%} to {q[horizon - 1, 8]:+0.00%;-0.00%} "
+                  + $"(10% to 90%), median {q[horizon - 1, 4]:+0.00%;-0.00%}");
 
-forecaster.InferPath(ohlcva, timeMs, lean, upCount, dispersion: default, path,
-    context, horizon, rollouts, greedy: false, temperature: 1f, topP: 1f);
+// Kronos also hands over the paths themselves, for whatever quantiles of the close do not say.
+var paths = new float[forecaster.Rollouts * horizon * BarSeries.Channels];
+forecaster.SamplePaths([bars], horizon, paths);
+float Value(int rollout, int step, int channel) => paths[(rollout * horizon + step) * BarSeries.Channels + channel];
 
-Console.WriteLine($"lean {lean[0] * 1e4:+0.0;-0.0}bp over {horizon} bars, "
-                  + $"{upCount[0]}/{rollouts} rollouts positive\n");
+var rollouts = Enumerable.Range(0, forecaster.Rollouts).ToArray();
+var touched = rollouts.Count(r => Enumerable.Range(0, horizon).Any(s => Value(r, s, 1) > last.High));
+Console.WriteLine($"{touched}/{rollouts.Length} paths rise above the last bar's high on the way\n");
 
 // Channels are decoded independently, so ordering is not guaranteed. Clamp for anything
 // that will be plotted or treated as a real candle.
+Console.WriteLine("mean of the paths");
 Console.WriteLine("step         open       high        low      close   out of order");
-var last = history[^1].CloseTime;
 for (var j = 0; j < horizon; j++)
 {
-    var b = j * KronosForecaster.Channels;
-    float o = path[b + 0], h = path[b + 1], l = path[b + 2], c = path[b + 3];
+    float Mean(int channel) => rollouts.Average(r => Value(r, j, channel));
+    var (o, h, l, c) = (Mean(0), Mean(1), Mean(2), Mean(3));
     var outOfOrder = h < MathF.Max(o, c) || l > MathF.Min(o, c);
-    Console.WriteLine($"{last.AddMinutes(5 * (j + 1)):HH:mm}  {o,10:F2} {h,10:F2} {l,10:F2} {c,10:F2}"
+    Console.WriteLine($"{last.CloseTime.AddMinutes(5 * (j + 1)):HH:mm}  {o,10:F2} {h,10:F2} {l,10:F2} {c,10:F2}"
                       + (outOfOrder ? "   yes" : ""));
-}
-
-static void WriteBar(Span<float> ohlcva, Span<long> timeMs, int index,
-    float open, float high, float low, float close, float volume, float amount,
-    long closeTimeMs)
-{
-    var o = index * KronosForecaster.Channels;
-    ohlcva[o + 0] = open;
-    ohlcva[o + 1] = high;
-    ohlcva[o + 2] = low;
-    ohlcva[o + 3] = close;
-    ohlcva[o + 4] = volume;
-    ohlcva[o + 5] = amount;
-    timeMs[index] = closeTimeMs;
 }
 
 static List<Candle> BuildHistory(int n)
@@ -91,7 +80,7 @@ static List<Candle> BuildHistory(int n)
     return bars;
 }
 
-/// <summary>A caller's own candle type. The library takes spans rather than a candle
+/// <summary>A caller's own candle type. The library takes flat arrays rather than a candle
 /// abstraction, so this exists to show the conversion, not because it is required.</summary>
 internal readonly record struct Candle(
     DateTimeOffset CloseTime, float Open, float High, float Low, float Close, float Volume);

@@ -266,7 +266,12 @@ public sealed class StackedMixingTransformer : Module<Tensor, Tensor, Tensor>
     public override Tensor forward(Tensor x, Tensor patchMask)
     {
         var h = x;
-        foreach (var layer in layers) h = layer.forward(h, patchMask);
+        foreach (var layer in layers)
+        {
+            var next = layer.forward(h, patchMask);
+            if (!ReferenceEquals(h, x)) h.Dispose();     // spent, and as large as the pass itself
+            h = next;
+        }
         return h;
     }
 }

@@ -126,12 +126,12 @@ public sealed class KronosModel : nn.Module
         for (var i = 0; i < transformer.Count; i++) transformer[i].Load(st, $"transformer.{i}");
     }
 
-    public static KronosModel FromCheckpoint(ICheckpoint checkpoint, Device device)
+    public static KronosModel FromCheckpoint(IModelWeights weights, Device device)
     {
-        var cfg = System.Text.Json.JsonDocument.Parse(checkpoint.ModelConfigJson).RootElement;
+        var cfg = System.Text.Json.JsonDocument.Parse(weights.ModelConfigJson).RootElement;
         long G(string k) => cfg.GetProperty(k).GetInt64();
-        using var stream = checkpoint.OpenModel();
-        var st = Safetensors.Load(stream, $"{checkpoint.Name}/model");
+        using var stream = weights.OpenModel();
+        var st = Safetensors.Load(stream, weights.Name);
         var model = new KronosModel(G("s1_bits"), G("s2_bits"), G("d_model"), G("n_heads"), G("ff_dim"), G("n_layers"));
         using (no_grad()) model.Load(st);
         model.to(device);

@@ -4,19 +4,11 @@ using Xunit;
 namespace Tsfm.Forecasting.Kronos.Tests;
 
 /// <summary>
-/// The parts of the forecaster that hold without weights loaded: the row arithmetic every
-/// caller sizes its buffers from, the calendar features, and the seeding rule.
+/// The parts of the forecaster that hold without weights loaded: the calendar features, the
+/// seeding rule and the policies built on it.
 /// </summary>
 public class ForecasterContractTests
 {
-    [Theory]
-    [InlineData(385, 384, 2)]
-    [InlineData(384, 384, 1)]
-    [InlineData(420, 384, 37)]
-    [InlineData(100, 384, -283)]   // negative: caller must treat <= 0 as "no output"
-    public void OutputCountIsBarsMinusContextPlusOne(int bars, int context, int expected)
-        => Assert.Equal(expected, KronosForecaster.OutputCount(bars, context));
-
     [Fact]
     public void WeekdayIsMondayZero()
     {
@@ -66,5 +58,35 @@ public class ForecasterContractTests
         var a = KronosForecaster.SeedFor(1_772_000_000_000);
         var b = KronosForecaster.SeedFor(1_772_000_300_000);
         Assert.True(Math.Abs(a - b) > 1L << 32, $"seeds too close: {a} vs {b}");
+    }
+
+    [Fact]
+    public void ASettingWithoutMeaningIsRefusedWhenSet()
+    {
+        var forecaster = new KronosForecaster(null!, null!, 64, null!);
+        foreach (var bad in (float[])[-1f, float.NaN])
+        {
+            Assert.Throws<ArgumentOutOfRangeException>(() => forecaster.Temperature = bad);
+            Assert.Throws<ArgumentOutOfRangeException>(() => forecaster.TopP = bad);
+        }
+        Assert.Throws<ArgumentOutOfRangeException>(() => forecaster.Rollouts = 0);
+        foreach (var bad in (double[][])[[], [0.5, 0.5], [0.9, 0.1], [0.5, 1.1], [double.NaN]])
+            Assert.Throws<ArgumentException>(() => forecaster.Quantiles = bad);
+    }
+
+    [Fact]
+    public void SeedPoliciesDifferInWhatTheySeparate()
+    {
+        long[] times = [1_772_000_000_000, 1_772_000_300_000];
+        BarSeries Series(float close) => new(new[] { 1f, 2f, 1f, 2f, 5f, 9f, 2f, 3f, 2f, close, 5f, 9f }, times);
+        var (a, b) = (Series(2.5f), Series(2.75f));
+
+        Assert.Equal(SamplingSeeds.AnchorTime(a), SamplingSeeds.AnchorTime(b));
+        Assert.NotEqual(SamplingSeeds.PerSeries(a), SamplingSeeds.PerSeries(b));
+        Assert.Equal(SamplingSeeds.PerSeries(a), SamplingSeeds.PerSeries(Series(2.5f)));
+
+        var salted = SamplingSeeds.Salted(SamplingSeeds.AnchorTime, 1);
+        Assert.Equal(salted(a), salted(b));
+        Assert.NotEqual(SamplingSeeds.AnchorTime(a), salted(a));
     }
 }

@@ -6,7 +6,7 @@ using static TorchSharp.torch;
 namespace Tsfm.Forecasting.TimesFm.IntegrationTests;
 
 /// <summary>
-/// Covers <see cref="TimesFmForecaster.ForecastJoint"/>.
+/// Joint forecasts from the published checkpoint.
 ///
 /// <para>Gated on the checkpoint being present and therefore vacuous in CI: the TimesFM
 /// weights are ~1.2 GB and non-commercially licensed, so they are never fetched there.
@@ -101,15 +101,23 @@ public class JointForecastTests(ITestOutputHelper output)
         Assert.Contains("target", ex.Message, StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>Seven days of context and seven known ahead, as they come: no caller-side
+    /// padding, and nothing read from the steps that are missing.</summary>
     [Fact]
-    public void ContextMustFillWholePatchesAndLeaveRoom()
+    public void AContextNeedNotFillAPatch()
     {
         var f = Load(); if (f is null) return;
-        // Not a multiple of the patch length.
-        Assert.Throws<ArgumentException>(() => f.ForecastJoint(
-            Series(0f), Variates, Patch - 1, Horizon, [false, true, true]));
-        // Leaves no patch to roll the known future from.
-        Assert.Throws<ArgumentException>(() => f.ForecastJoint(
+        float[] s = [30, 31, 29, 30, 32, 30, 31, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0];
+        var q = f.ForecastJoint(s, 2, 7, 7, [false, true]);
+        var mid = q.GetLength(1) / 2;
+        for (var h = 0; h < 7; h++) Assert.InRange(q[h, mid], 25, 36);
+    }
+
+    [Fact]
+    public void AKnownVariateMustReachTheHorizon()
+    {
+        var f = Load(); if (f is null) return;
+        Assert.Throws<ArgumentOutOfRangeException>(() => f.ForecastJoint(
             Series(0f), Variates, Patch * 2, Horizon, [false, true, true]));
     }
 

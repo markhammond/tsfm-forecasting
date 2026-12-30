@@ -290,7 +290,12 @@ public sealed class Transformer : Module
         using var s = NewDisposeScope();
         var rope = Rope(x.shape[1], x.device);
         var h = x;
-        foreach (var layer in layers) h = layer.Forward(h, timeMask, groupMask, rope);
+        foreach (var layer in layers)
+        {
+            var next = layer.Forward(h, timeMask, groupMask, rope);
+            if (!ReferenceEquals(h, x)) h.Dispose();     // spent, and as large as the pass itself
+            h = next;
+        }
         return out_norm.forward(h).MoveToOuterDisposeScope();
     }
 }

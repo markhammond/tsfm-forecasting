@@ -66,13 +66,13 @@ public class BatchTests
         var bars = new float[50 * 6];
         for (var i = 0; i < 50; i++)
         for (var c = 0; c < 6; c++) bars[i * 6 + c] = c < 4 ? 100f + MathF.Sin(i / 4f) + c * 0.1f : 500f + i;
-        ReadOnlyMemory<float>[] windows = [bars.AsMemory(0, 20 * 6), bars.AsMemory(6, 33 * 6), bars];
+        BarSeries[] windows = [new(bars.AsMemory(0, 20 * 6)), new(bars.AsMemory(6, 33 * 6)), new(bars)];
         var batched = new double[f.BatchOutputLength(windows.Length, Horizon)];
         f.ForecastBatch(windows, Horizon, batched);
         var q = f.Config.NumQuantiles;
         for (var i = 0; i < windows.Length; i++)
         {
-            var single = f.Forecast(windows[i].Span, Horizon);
+            var single = f.Forecast(windows[i], Horizon);
             for (var h = 0; h < Horizon; h++)
             for (var k = 0; k < q; k++)
                 Close(single[h, k], batched[(i * Horizon + h) * q + k]);

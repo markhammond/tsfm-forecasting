@@ -7,7 +7,7 @@ using static TorchSharp.torch;
 namespace Tsfm.Forecasting.T0.Tests;
 
 /// <summary>
-/// Behaviour of the published checkpoints through <see cref="T0Forecaster.ForecastJoint"/>.
+/// Behaviour of the published checkpoints through <see cref="T0Forecaster.ForecastJointBatch"/>.
 ///
 /// <para>Gated on the checkpoint being present, and so vacuous in CI, which does not fetch
 /// ~1.4 GB of weights. Fetch them with scripts/fetch-t0-checkpoint.sh to run these locally;

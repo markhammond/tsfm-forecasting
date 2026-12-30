@@ -7,7 +7,7 @@ using static TorchSharp.torch;
 namespace Tsfm.Forecasting.Kronos.IntegrationTests;
 
 /// <summary>
-/// <see cref="KronosForecaster.KeyValueCache"/> on and off with trained weights. Both draw the
+/// The key-value cache on and off with trained weights. Both draw the
 /// same uniforms, so sampled paths agree one by one and not merely on average — all but a stray
 /// one, as rounding flips about one token in 20,000. The arithmetic itself is covered, step by
 /// step and without weights, in the unit tests.
@@ -22,13 +22,13 @@ public class KeyValueCacheTests : IDisposable
     public void Dispose() => _forecaster.Dispose();
 
     [Theory]
-    [InlineData(true, 1f, 0)]
-    [InlineData(false, 1f, 2)]       // of 18 paths, 432 tokens; a fault would part most of them
-    [InlineData(false, 0.9f, 2)]
-    public void PathsAgreeOneByOne(bool greedy, float topP, int allowed)
+    [InlineData(0f, 1f, 0)]
+    [InlineData(1f, 1f, 2)]       // of 18 paths, 432 tokens; a fault would part most of them
+    [InlineData(1f, 0.9f, 2)]
+    public void PathsAgreeOneByOne(float temperature, float topP, int allowed)
     {
         const int bars = Context + Rows - 1;
-        var ohlcva = new float[bars * KronosForecaster.Channels];
+        var ohlcva = new float[bars * BarSeries.Channels];
         var times = new long[bars];
         var random = new Random(5);
         var close = 60_000f;
@@ -36,7 +36,7 @@ public class KeyValueCacheTests : IDisposable
         {
             var open = close;
             close *= 1f + 0.004f * (float)(random.NextDouble() - 0.5);
-            var o = i * KronosForecaster.Channels;
+            var o = i * BarSeries.Channels;
             ohlcva[o + 0] = open;
             ohlcva[o + 1] = MathF.Max(open, close) * 1.001f;
             ohlcva[o + 2] = MathF.Min(open, close) * 0.999f;
@@ -46,24 +46,22 @@ public class KeyValueCacheTests : IDisposable
             times[i] = 1_772_000_000_000 + i * 300_000L;
         }
 
-        // The aggregator sees every rollout of every channel and step, in one fixed order.
-        List<float> Samples(bool cached)
+        (_forecaster.Rollouts, _forecaster.Temperature, _forecaster.TopP, _forecaster.MaxRowsPerPass) = (Rollouts, temperature, topP, 2);
+        BarSeries[] windows = [.. Enumerable.Range(0, Rows).Select(w => new BarSeries(
+            ohlcva.AsMemory(w * BarSeries.Channels, Context * BarSeries.Channels), times.AsMemory(w, Context)))];
+        float[] Paths(bool cached)
         {
             _forecaster.KeyValueCache = cached;
-            var samples = new List<float>();
-            Assert.True(_forecaster.InferPath(ohlcva, times, new float[Rows], new int[Rows], default,
-                new float[KronosForecaster.PathLength(bars, Context, Horizon)],
-                Context, Horizon, Rollouts, greedy, 1f, topP,
-                s => { foreach (var v in s) samples.Add(v); return s[0]; }, batch: 2));
-            return samples;
+            var paths = new float[Rows * Rollouts * Horizon * BarSeries.Channels];
+            _forecaster.SamplePaths(windows, Horizon, paths);
+            return paths;
         }
 
-        var (with, without) = (Samples(true), Samples(false));
-        Assert.Equal(Rows * Horizon * KronosForecaster.Channels * Rollouts, with.Count);
-        var parted = new HashSet<(int row, int rollout)>();
-        for (var i = 0; i < with.Count; i++)
+        var (with, without) = (Paths(true), Paths(false));
+        var parted = new HashSet<int>();
+        for (var i = 0; i < with.Length; i++)
             if (Math.Abs(with[i] - without[i]) > 1e-5 * Math.Max(1.0, Math.Abs(without[i])))
-                parted.Add((i / (Horizon * KronosForecaster.Channels * Rollouts), i % Rollouts));
+                parted.Add(i / (Horizon * BarSeries.Channels));
         Assert.True(parted.Count <= allowed, $"{parted.Count} of {Rows * Rollouts} paths differ");
     }
 }

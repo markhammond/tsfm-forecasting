@@ -8,7 +8,7 @@ using static TorchSharp.torch;
 namespace Tsfm.Forecasting.Kronos.IntegrationTests;
 
 /// <summary>
-/// Exercises <see cref="KronosForecaster.InferPath"/> against real weights. Kronos-mini
+/// Exercises <see cref="KronosForecaster.SamplePaths"/> against real weights. Kronos-mini
 /// is used throughout: the path contract does not vary by checkpoint, and Mini costs a
 /// fraction of Small to fetch.
 /// </summary>
@@ -28,114 +28,82 @@ public class PathTests(ITestOutputHelper output) : IDisposable
     {
         Assert.Equal(2048, _forecaster.MaxContext);
 
-        var over = _forecaster.MaxContext + 1;
-        var (ohlcva, times) = Synthetic(over + 1);
-        var rows = KronosForecaster.OutputCount(over + 1, over);
-        var ex = Assert.Throws<ArgumentOutOfRangeException>(() => _forecaster.Infer(
-            ohlcva, times, new float[rows], new int[rows], default,
-            over, Horizon, Rollouts, greedy: true, 1f, 1f));
+        var ex = Assert.Throws<ArgumentOutOfRangeException>(
+            () => _forecaster.Forecast(Windows(_forecaster.MaxContext + 1)[0], Horizon));
         Assert.Contains(_forecaster.MaxContext.ToString(), ex.Message);
     }
 
     [Fact]
-    public void PathLengthMatchesWhatInferPathWrites()
+    public void WrongSizedOutputThrowsWithTheExpectedCount()
     {
-        var rows = KronosForecaster.OutputCount(Bars, Context);
-        Assert.Equal(rows * Horizon * 6, KronosForecaster.PathLength(Bars, Context, Horizon));
+        _forecaster.Rollouts = Rollouts;
+        var windows = Windows();
+        var ex = Assert.Throws<ArgumentException>(() => _forecaster.SamplePaths(windows, Horizon, new float[7]));
+        Assert.Contains((windows.Length * Rollouts * Horizon * 6).ToString(), ex.Message);
     }
 
+    /// <summary>And the paths differ, or every quantile would be the same number.</summary>
     [Fact]
-    public void WrongSizedPathThrowsWithTheExpectedCount()
+    public void QuantilesAreThoseOfThePathsCloses()
     {
-        var (ohlcva, times) = Synthetic();
-        var rows = KronosForecaster.OutputCount(Bars, Context);
-        var ex = Assert.Throws<ArgumentException>(() => _forecaster.InferPath(
-            ohlcva, times, new float[rows], new int[rows], default, new float[7],
-            Context, Horizon, Rollouts, greedy: true, 1f, 1f));
-        Assert.Contains(KronosForecaster.PathLength(Bars, Context, Horizon).ToString(), ex.Message);
-    }
+        _forecaster.Rollouts = Rollouts;
+        _forecaster.Quantiles = [0, 0.5, 1];
+        var window = Windows()[^1];
+        var q = _forecaster.Forecast(window, Horizon);
+        var paths = Paths([window]);
 
-    /// <summary>The close channel of the path must reproduce the directional lean, which
-    /// is computed from an independent read of the same decode. Greedy removes sampling so
-    /// the two are directly comparable.</summary>
-    [Fact]
-    public void PathCloseChannelReconcilesWithLean()
-    {
-        var (ohlcva, times) = Synthetic();
-        var rows = KronosForecaster.OutputCount(Bars, Context);
-        var lean = new float[rows];
-        var path = new float[KronosForecaster.PathLength(Bars, Context, Horizon)];
-
-        Assert.True(_forecaster.InferPath(ohlcva, times, lean, new int[rows], default, path,
-            Context, Horizon, Rollouts, greedy: true, 1f, 1f));
-
-        var anchorClose = ohlcva[(Context - 1) * 6 + 3];
-        double sum = 0;
-        for (var j = 0; j < Horizon; j++) sum += path[j * 6 + 3];
-        var fromPath = sum / Horizon / anchorClose - 1.0;
-
-        output.WriteLine($"lean {lean[0]:F9}  from path {fromPath:F9}");
-        Assert.Equal(lean[0], fromPath, 6);
+        for (var h = 0; h < Horizon; h++)
+        {
+            var closes = Enumerable.Range(0, Rollouts).Select(r => paths[(r * Horizon + h) * 6 + 3] / (double)window.Ohlcva.Span[^3] - 1).Order().ToArray();
+            Assert.Equal(closes[0], q[h, 0], 9);
+            Assert.Equal((closes[Rollouts / 2 - 1] + closes[Rollouts / 2]) / 2, q[h, 1], 9);
+            Assert.Equal(closes[^1], q[h, 2], 9);
+            Assert.True(closes[^1] > closes[0]);
+        }
     }
 
     [Fact]
     public void EveryProjectedValueIsFinite()
     {
-        var (ohlcva, times) = Synthetic();
-        var rows = KronosForecaster.OutputCount(Bars, Context);
-        var path = new float[KronosForecaster.PathLength(Bars, Context, Horizon)];
-
-        Assert.True(_forecaster.InferPath(ohlcva, times, new float[rows], new int[rows],
-            default, path, Context, Horizon, Rollouts, greedy: false, 1f, 1f));
-        Assert.All(path, v => Assert.True(float.IsFinite(v)));
-    }
-
-    [Fact]
-    public void AggregatorChoiceChangesTheResult()
-    {
-        var (ohlcva, times) = Synthetic();
-        var rows = KronosForecaster.OutputCount(Bars, Context);
-        var mean = new float[KronosForecaster.PathLength(Bars, Context, Horizon)];
-        var high = new float[mean.Length];
-
-        _forecaster.InferPath(ohlcva, times, new float[rows], new int[rows], default, mean,
-            Context, Horizon, Rollouts, false, 1f, 1f, RolloutAggregators.Mean);
-        _forecaster.InferPath(ohlcva, times, new float[rows], new int[rows], default, high,
-            Context, Horizon, Rollouts, false, 1f, 1f, RolloutAggregators.AtQuantile(0.9));
-
-        // A high quantile must sit above the mean somewhere, or the reducer is being ignored.
-        Assert.Contains(Enumerable.Range(0, mean.Length), i => high[i] > mean[i]);
+        _forecaster.Rollouts = Rollouts;
+        Assert.All(Paths(Windows()), v => Assert.True(float.IsFinite(v)));
     }
 
     /// <summary>Records how often independently decoded channels break OHLC ordering. This
-    /// is the model's behaviour, not the port's, and the README documents it — the test
+    /// is the model's behaviour, not the port's, and the XML docs record it — the test
     /// exists so a change in that behaviour is noticed rather than assumed.</summary>
     [Fact]
     public void OhlcOrderingIsNotGuaranteed()
     {
-        var (ohlcva, times) = Synthetic();
-        var rows = KronosForecaster.OutputCount(Bars, Context);
-        var path = new float[KronosForecaster.PathLength(Bars, Context, Horizon)];
+        _forecaster.Rollouts = Rollouts;
+        var windows = Windows();
+        var paths = Paths(windows);
+        float Mean(int window, int step, int channel)
+            => (float)Enumerable.Range(0, Rollouts).Average(r => paths[((window * Rollouts + r) * Horizon + step) * 6 + channel]);
 
-        foreach (var (name, agg) in new (string, RolloutAggregator)[]
-                 { ("mean", RolloutAggregators.Mean), ("single rollout", RolloutAggregators.Rollout(0)) })
+        foreach (var (name, value) in new (string, Func<int, int, int, float>)[]
+                 { ("mean", Mean), ("single rollout", (w, s, c) => paths[(w * Rollouts * Horizon + s) * 6 + c]) })
         {
-            _forecaster.InferPath(ohlcva, times, new float[rows], new int[rows], default, path,
-                Context, Horizon, Rollouts, greedy: false, 1f, 1f, agg);
-
-            int bad = 0, total = rows * Horizon;
-            for (var i = 0; i < total; i++)
-            {
-                var b = i * 6;
-                if (path[b + 1] < MathF.Max(path[b + 0], path[b + 3]) ||
-                    path[b + 2] > MathF.Min(path[b + 0], path[b + 3])) bad++;
-            }
+            int bad = 0, total = windows.Length * Horizon;
+            for (var w = 0; w < windows.Length; w++)
+            for (var s = 0; s < Horizon; s++)
+                if (value(w, s, 1) < MathF.Max(value(w, s, 0), value(w, s, 3)) ||
+                    value(w, s, 2) > MathF.Min(value(w, s, 0), value(w, s, 3))) bad++;
             output.WriteLine($"{name,-14} {bad}/{total} candles break OHLC ordering ({100.0 * bad / total:F1}%)");
         }
     }
 
-    private static (float[] Ohlcva, long[] TimeMs) Synthetic(int bars = Bars)
+    private float[] Paths(BarSeries[] windows)
     {
+        var paths = new float[windows.Length * Rollouts * Horizon * 6];
+        _forecaster.SamplePaths(windows, Horizon, paths);
+        return paths;
+    }
+
+    /// <summary>Every window of <paramref name="context"/> bars along one series.</summary>
+    private static BarSeries[] Windows(int context = Context)
+    {
+        var bars = context + Bars - Context;
         var ohlcva = new float[bars * 6];
         var times = new long[bars];
         var t0 = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds();
@@ -151,6 +119,7 @@ public class PathTests(ITestOutputHelper output) : IDisposable
             ohlcva[i * 6 + 5] = ohlcva[i * 6 + 4] * mid;
             times[i] = t0 + i * 300_000L;
         }
-        return (ohlcva, times);
+        return [.. Enumerable.Range(0, bars - context + 1)
+            .Select(i => new BarSeries(ohlcva.AsMemory(i * 6, context * 6), times.AsMemory(i, context)))];
     }
 }

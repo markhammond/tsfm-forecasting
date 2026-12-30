@@ -4,7 +4,7 @@
         <IsPackable>true</IsPackable>
         <PackageId>Tsfm.Forecasting</PackageId>
         <PackageLicenseExpression>MIT</PackageLicenseExpression>
-        <Description>Shared plumbing for time-series foundation model inference on .NET: a safetensors reader and the checkpoint abstraction. Model support ships in Tsfm.Forecasting.*</Description>
+        <Description>What time-series foundation models on .NET share: the forecaster interfaces, a safetensors reader and sources of weights. Model support ships in Tsfm.Forecasting.*</Description>
         <PackageTags>timeseries;forecasting;foundation-model;safetensors;torchsharp</PackageTags>
     </PropertyGroup>
 

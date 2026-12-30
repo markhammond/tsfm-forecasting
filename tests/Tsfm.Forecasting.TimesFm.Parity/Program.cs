@@ -29,7 +29,7 @@ using var _ = no_grad();
 using var fx = Safetensors.Load(fixturePath);
 Tensor E(string n) => fx.Get(n).to(device);
 
-var model = TimesFmModel.Load(ckpt, device);
+var model = TimesFmModel.Load(new DirectoryWeights(ckpt), device);
 
 var values = E("in_values");
 var masks = E("in_masks").to(ScalarType.Bool);

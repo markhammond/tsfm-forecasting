@@ -21,9 +21,9 @@ public sealed record TimesFmConfig(
     public int Rolls => OutputPatchLen / InputPatchLen;
     public int NumQuantiles => Quantiles.Length;
 
-    public static TimesFmConfig Load(string path)
+    public static TimesFmConfig Parse(string json)
     {
-        using var doc = JsonDocument.Parse(File.ReadAllText(path));
+        using var doc = JsonDocument.Parse(json);
         var r = doc.RootElement;
         var tc = r.GetProperty("transformer_config");
         var t = tc.GetProperty("transformer");
@@ -65,6 +65,8 @@ public sealed class TimesFmModel : Module<Tensor, Tensor, Tensor, Tensor>
         output_head = Linear(cfg.ModelDims, cfg.OutputPatchLen * cfg.NumQuantiles, hasBias: true);
         RegisterComponents();
     }
+
+    public TimesFmConfig Config => _cfg;
 
     /// <summary>Patch embedding input and its projection — exposed so parity can be
     /// bisected rather than judged on the final logits alone.</summary>
@@ -115,12 +117,11 @@ public sealed class TimesFmModel : Module<Tensor, Tensor, Tensor, Tensor>
     /// <summary>Bind published weights by their PyTorch names. Every parameter must be
     /// matched: a silently unbound tensor leaves random init in place and still
     /// produces plausible forecasts.</summary>
-    public static TimesFmModel Load(string checkpointDir, Device device)
+    public static TimesFmModel Load(IModelWeights weights, Device device)
     {
-        var cfg = TimesFmConfig.Load(Path.Combine(checkpointDir, "config.json"));
-        var net = new TimesFmModel(cfg);
-
-        using var st = Safetensors.Load(Path.Combine(checkpointDir, "model.safetensors"));
+        var net = new TimesFmModel(TimesFmConfig.Parse(weights.ModelConfigJson));
+        using var stream = weights.OpenModel();
+        using var st = Safetensors.Load(stream, weights.Name);
         var named = net.named_parameters().ToDictionary(p => p.name, p => p.parameter);
 
         var bound = 0;
@@ -142,7 +143,7 @@ public sealed class TimesFmModel : Module<Tensor, Tensor, Tensor, Tensor>
             throw new InvalidDataException(
                 $"{missing.Count} parameters absent from the checkpoint, e.g. {string.Join(", ", missing.Take(5))}");
 
-        Console.Error.WriteLine($"bound {bound} parameters from {checkpointDir}");
+        Console.Error.WriteLine($"bound {bound} parameters from {weights.Name}");
         net.to(device);
         net.eval();
         return net;
