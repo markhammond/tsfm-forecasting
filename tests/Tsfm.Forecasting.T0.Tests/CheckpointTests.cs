@@ -1,16 +1,18 @@
+using System.Reflection;
 using TorchSharp;
 using Xunit;
 using Xunit.Abstractions;
+using Xunit.Sdk;
 
 using static TorchSharp.torch;
 
 namespace Tsfm.Forecasting.T0.Tests;
 
 /// <summary>
-/// Behaviour of the published checkpoints through <see cref="T0Forecaster.ForecastJoint"/>.
+/// Behaviour of the published checkpoints through <see cref="T0Forecaster.ForecastJointBatch"/>.
 ///
-/// <para>Gated on the checkpoint being present, and so vacuous in CI, which does not fetch
-/// ~1.4 GB of weights. Fetch them with scripts/fetch-t0-checkpoint.sh to run these locally;
+/// <para>Skipped where the checkpoint is absent, and so in CI, which does not fetch ~1.4 GB
+/// of weights. Fetch them with scripts/fetch-t0-checkpoint.sh to run these locally;
 /// numerical agreement with the reference is the parity harness's job, not this one's.</para>
 /// </summary>
 public class CheckpointTests(ITestOutputHelper output)
@@ -20,12 +22,13 @@ public class CheckpointTests(ITestOutputHelper output)
     private static string Dir(string name) => Path.Combine(
         Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../..")), "checkpoints", name);
 
-    private T0Forecaster? Load(string name)
+    /// <summary>A checkpoint to test: reported as skipped where its weights are absent.</summary>
+    private sealed class CheckpointAttribute(string name, params object[] rest) : DataAttribute
     {
-        if (File.Exists(Path.Combine(Dir(name), "model.safetensors")))
-            return T0Forecaster.Load(Dir(name), new Device(DeviceType.CPU));
-        output.WriteLine($"{name} absent — vacuous");
-        return null;
+        public override string? Skip
+            => File.Exists(Path.Combine(Dir(name), "model.safetensors")) ? null : "no weights: see scripts/fetch-t0-checkpoint.sh";
+
+        public override IEnumerable<object[]> GetData(MethodInfo test) => [[name, .. rest]];
     }
 
     /// <summary>Variate 0 is the target, driven by variate 1 one step ahead; 1 is known
@@ -45,21 +48,21 @@ public class CheckpointTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData("t0-alpha", 5)]
-    [InlineData("t0-beta", 21)]
+    [Checkpoint("t0-alpha", 5)]
+    [Checkpoint("t0-beta", 21)]
     public void QuantileGridComesFromTheCheckpoint(string name, int levels)
     {
-        var f = Load(name); if (f is null) return;
+        var f = T0Forecaster.Load(Dir(name), new Device(DeviceType.CPU));
         Assert.Equal(levels, f.Quantiles.Count);
         Assert.Contains(0.5, f.Quantiles);
     }
 
     [Theory]
-    [InlineData("t0-alpha")]
-    [InlineData("t0-beta")]
+    [Checkpoint("t0-alpha")]
+    [Checkpoint("t0-beta")]
     public void KnownFutureValuesChangeTheForecast(string name)
     {
-        var f = Load(name); if (f is null) return;
+        var f = T0Forecaster.Load(Dir(name), new Device(DeviceType.CPU));
         var a = f.ForecastJoint(Series(+8f), Variates, Context, Horizon, [false, true, true]);
         var b = f.ForecastJoint(Series(-8f), Variates, Context, Horizon, [false, true, true]);
 
@@ -70,22 +73,22 @@ public class CheckpointTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData("t0-alpha")]
-    [InlineData("t0-beta")]
+    [Checkpoint("t0-alpha")]
+    [Checkpoint("t0-beta")]
     public void IdenticalInputGivesIdenticalForecast(string name)
     {
-        var f = Load(name); if (f is null) return;
+        var f = T0Forecaster.Load(Dir(name), new Device(DeviceType.CPU));
         var s = Series(0f);
         Assert.Equal(f.ForecastJoint(s, Variates, Context, Horizon, [false, true, true]),
                      f.ForecastJoint(s, Variates, Context, Horizon, [false, true, true]));
     }
 
     [Theory]
-    [InlineData("t0-alpha")]
-    [InlineData("t0-beta")]
+    [Checkpoint("t0-alpha")]
+    [Checkpoint("t0-beta")]
     public void QuantilesAreOrderedAndFinite(string name)
     {
-        var f = Load(name); if (f is null) return;
+        var f = T0Forecaster.Load(Dir(name), new Device(DeviceType.CPU));
         var q = f.ForecastJoint(Series(0f), Variates, Context, Horizon, [false, true, true]);
         for (var h = 0; h < Horizon; h++)
         for (var i = 0; i < q.GetLength(1); i++)

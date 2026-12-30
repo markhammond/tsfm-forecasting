@@ -1,324 +1,272 @@
-using System.Runtime.InteropServices;
-
 using static TorchSharp.torch;
 
 namespace Tsfm.Forecasting.TimesFm;
 
 /// <summary>
-/// Quantile forecasts of forward return from OHLCVA bars, with the six channels supplied
-/// as variates.
+/// Quantile forecasts from TimesFM 3.0: of the close from OHLCVA bars, or jointly over any
+/// series, some of which may be known into the future.
 ///
-/// <para>Every variate is marked a target. That is not cosmetic: the preprocessing masks
-/// future covariate slots only for target variates, so a channel left non-target is handed
-/// its own future values. Marking close alone would leak tomorrow's high, low and volume
-/// into today's forecast and flatter the model enormously.</para>
+/// <para>Variates are attended jointly, so related series inform one another, and normalised
+/// independently, so a price in the thousands beside a flag in {0,1} needs no scaling. They have
+/// no identity or order. A context of any length is left-padded onto the patch grid and the
+/// padding masked, as in the reference.</para>
+///
+/// <para>Every variate not marked known is a target, all six channels of a bar included. That is
+/// not cosmetic: preprocessing withholds the future only of targets, so a channel left
+/// non-target would be handed its own.</para>
 /// </summary>
-/// <remarks>Inference is not thread safe.</remarks>
-public sealed class TimesFmForecaster(TimesFmModel model, TimesFmConfig config, Device device)
-    : IQuantileForecaster
+/// <remarks>Inference is not thread safe. The forecaster owns <paramref name="model"/>.</remarks>
+public sealed class TimesFmForecaster(TimesFmModel model, Device device, string name = "") : IQuantileForecaster
 {
     private const int CloseChannel = 3;    // open, high, low, close, volume, amount
-    private const int Channels = 6;
+    private const int Channels = BarSeries.Channels;
 
-    public TimesFmConfig Config => config;
+    private readonly TimesFmConfig _c = model.Config;
+
+    public TimesFmConfig Config => _c;
 
     /// <inheritdoc/>
-    public IReadOnlyList<double> Quantiles => config.Quantiles;
+    public string CheckpointName => name;
 
-    public static TimesFmForecaster Load(string checkpointDir, Device device)
-    {
-        var cfg = TimesFmConfig.Load(Path.Combine(checkpointDir, "config.json"));
-        return new TimesFmForecaster(TimesFmModel.Load(checkpointDir, device), cfg, device);
-    }
+    /// <inheritdoc/>
+    public IReadOnlyList<double> Quantiles => _c.Quantiles;
 
+    /// <summary>Longest context, 15,360 steps. The reference keeps the most recent of a longer
+    /// one without saying so; it is refused here.</summary>
+    public int MaxContext => 15360;
 
-    /// <summary>
-    /// Joint forecast over several series, any of which may be known into the future.
-    ///
-    /// <para>Variates are attended jointly, so related series inform one another. They are
-    /// normalised independently, so mixing scales — a price in the thousands beside a
-    /// promotion flag in {0,1} — needs no manual scaling.</para>
-    ///
-    /// <para>There is no variate identity or ordering: the model sees anonymous series and
-    /// infers their relationship from co-movement in the supplied window alone. Order
-    /// therefore carries no meaning, and cannot be got wrong.</para>
-    /// </summary>
-    /// <param name="series">Variate-major <c>[variates x (contextBars + horizon)]</c>, so
-    /// series <c>v</c> at step <c>t</c> is <c>series[v * (contextBars + horizon) + t]</c>.
-    /// The future region of a variate not marked known is never read.</param>
-    /// <param name="variates">Series supplied, at most <see cref="MaxVariates"/>.</param>
-    /// <param name="contextBars">Observed steps. With the horizon, must be a multiple of
-    /// the patch length.</param>
-    /// <param name="horizon">Steps ahead to return, 1..<c>OutputPatchLen</c>.</param>
-    /// <param name="knownFuture">Per variate: true where the future region of
-    /// <paramref name="series"/> holds real values the model may read. Empty means none.
-    /// A variate marked known is NOT a forecast target — marking a series you are
-    /// forecasting would hand it its own future.</param>
-    /// <param name="targetVariate">Which series the returned quantiles describe.</param>
-    /// <returns><c>[horizon, numQuantiles]</c> in the units of the target series.</returns>
-    public double[,] ForecastJoint(
-        ReadOnlySpan<float> series, int variates, int contextBars, int horizon,
-        ReadOnlySpan<bool> knownFuture = default, int targetVariate = 0)
-    {
-        var total = ValidateJoint(series.Length, variates, contextBars, horizon, knownFuture, targetVariate, "");
-        var known = new bool[variates];
-        if (!knownFuture.IsEmpty) knownFuture.CopyTo(known);
+    /// <summary>Longest horizon: the steps read off the last context patch, 64 for TimesFM 3.0.
+    /// The reference goes further by stitching on later patches, which is not ported.</summary>
+    public int MaxHorizon => _c.OutputPatchLen;
 
-        var result = new double[horizon, config.NumQuantiles];
-        JointCore(1, variates, total, contextBars, horizon, series.ToArray(), known, [targetVariate], [0],
-            MemoryMarshal.CreateSpan(ref result[0, 0], result.Length));
-        return result;
-    }
+    /// <inheritdoc/>
+    public bool ReadsBarTimes => false;
+
+    /// <summary>Variates, summed over entries, in one forward pass. Only entries with equal
+    /// variates and patches share one.</summary>
+    public int MaxRowsPerPass { get; set; } = 384;
 
     /// <summary>Most series this checkpoint attends over jointly, as it declares. Read
     /// from the checkpoint rather than assumed: it sits in the same config as the layer
     /// and head counts, and another checkpoint may state a different figure.</summary>
-    public int MaxVariates => config.MaxVariates;
+    public int MaxVariates => _c.MaxVariates;
 
     /// <summary>
-    /// Forward-return quantiles for each step up to <paramref name="horizon"/>.
+    /// Whether a joint forecast takes the straight line out of a series that mostly follows one,
+    /// out of its known future too, and puts it back on the forecast. On if the checkpoint says
+    /// so, as TimesFM 3.0 does.
     /// </summary>
-    /// <param name="ohlcva">Row-major <c>[L x 6]</c>: open, high, low, close, volume,
-    /// amount. L must be a multiple of the patch length. Every channel is supplied as a
-    /// variate and marked a target, so none is handed its own future values.</param>
-    /// <param name="horizon">Steps ahead to return, 1..<c>OutputPatchLen</c>. All of them
-    /// come from one forward pass, so a longer horizon costs nothing extra.</param>
-    /// <returns>[horizon, numQuantiles] of cumulative return relative to the anchor close.</returns>
-    public double[,] Forecast(ReadOnlySpan<float> ohlcva, int horizon)
+    /// <remarks>It helps a series that keeps to its line. A price does not, so bars are never
+    /// detrended, and a joint forecast of a price is better without.</remarks>
+    public bool LinearDetrending { get; set; } = model.Config.UseLinearDetrending;
+
+    public static TimesFmForecaster Load(IModelWeights weights, Device device)
+        => new(TimesFmModel.Load(weights, device), device, weights.Name);
+
+    /// <summary>Load from a snapshot directory holding <c>config.json</c> and
+    /// <c>model.safetensors</c>.</summary>
+    public static TimesFmForecaster Load(string checkpointDir, Device device)
+        => Load(new DirectoryWeights(checkpointDir, howToFetch:
+            "TimesFM weights cannot be bundled: fetch them with scripts/fetch-timesfm-checkpoint.sh, after "
+            + "reading their non-commercial licence."), device);
+
+    /// <inheritdoc/>
+    public void ForecastBatch(ReadOnlySpan<BarSeries> bars, int horizon, Span<double> returns)
     {
-        ValidateBars(ohlcva.Length, horizon, "");
-        var result = new double[horizon, config.NumQuantiles];
-        BarsCore(1, ohlcva.Length / Channels, horizon, ohlcva.ToArray(), [0],
-            MemoryMarshal.CreateSpan(ref result[0, 0], result.Length));
-        return result;
+        Entries.CheckHorizon(this, horizon);
+        Entries.CheckOutput(this, bars.Length, horizon, returns.Length, nameof(returns));
+        var lengths = new int[bars.Length];
+        for (var i = 0; i < bars.Length; i++) lengths[i] = Entries.CheckBars(this, bars, i, horizon, missing: false);
+
+        foreach (var pass in Passes(lengths, n => Patches(n), _ => Channels))
+        {
+            var input = new Input(pass.Length, Channels, Patches(lengths[pass[0]]), 0, _c.InputPatchLen);
+            var anchors = new float[pass.Length];
+            for (var j = 0; j < pass.Length; j++)
+            {
+                var ohlcva = bars[pass[j]].Ohlcva.Span;
+                for (var c = 0; c < Channels; c++)
+                {
+                    var column = input.Context(j * Channels + c, lengths[pass[j]]);
+                    for (var t = 0; t < column.Length; t++) column[t] = ohlcva[t * Channels + c];
+                }
+                anchors[j] = ohlcva[^(Channels - CloseChannel)];
+            }
+            Run(input, [.. pass.Select((_, j) => j * Channels + CloseChannel)], horizon, pass, returns, anchors);
+        }
     }
 
-    /// <summary>Entries stacked into one forward pass, at most. Memory grows linearly with
-    /// it; variate attention never crosses entries.</summary>
-    public int MaxBatchPerPass { get; set; } = 64;
-
-    /// <inheritdoc cref="IQuantileForecaster.BatchOutputLength"/>
-    public int BatchOutputLength(int entries, int horizon) => entries * horizon * config.NumQuantiles;
-
-    /// <summary>
-    /// <see cref="ForecastJoint"/> over many entries. TimesFM has no padding of variates or
-    /// context, so only entries of one shape — variates, total length and context — share a
-    /// pass; a batch of mixed shapes runs as one pass per shape. Backtest anchors along one
-    /// history are a single shape, and batch fully.
-    /// </summary>
-    /// <param name="batch">Entries, each with the constraints of <see cref="ForecastJoint"/>.</param>
-    /// <param name="horizon">Steps ahead, shared, 1..<c>OutputPatchLen</c>.</param>
-    /// <param name="quantiles">Receives <c>[entry][step][quantile]</c>; sized by
-    /// <see cref="BatchOutputLength"/>.</param>
+    /// <inheritdoc/>
+    /// <remarks>At most <see cref="MaxVariates"/> variates an entry.</remarks>
     public void ForecastJointBatch(ReadOnlySpan<JointSeries> batch, int horizon, Span<double> quantiles)
     {
-        ValidateDestination(quantiles.Length, batch.Length, horizon, nameof(quantiles));
-        var shapes = new (int Variates, int Total, int Context)[batch.Length];
+        Entries.CheckHorizon(this, horizon);
+        Entries.CheckOutput(this, batch.Length, horizon, quantiles.Length, nameof(quantiles));
+        var totals = new int[batch.Length];
         for (var i = 0; i < batch.Length; i++)
         {
-            var e = batch[i];
-            var total = ValidateJoint(e.Series.Length, e.Variates, e.ContextBars, horizon,
-                e.KnownFuture.Span, e.TargetVariate, $"batch[{i}]: ");
-            shapes[i] = (e.Variates, total, e.ContextBars);
+            totals[i] = Entries.CheckJoint(this, batch, i, horizon, missing: false);
+            if (batch[i].Variates > MaxVariates)
+                throw new ArgumentOutOfRangeException(nameof(batch),
+                    $"batch[{i}]: at most {MaxVariates} variates; got {batch[i].Variates}");
         }
 
-        foreach (var pass in Passes(shapes))
+        var contexts = Entries.Contexts(batch);
+        var shapes = new (int Variates, int Context, int Future)[contexts.Count];
+        for (var g = 0; g < shapes.Length; g++)
         {
-            var (v, total, context) = shapes[pass[0]];
-            var values = new float[pass.Length * v * total];
-            var known = new bool[pass.Length * v];
-            var targets = new int[pass.Length];
+            var e = batch[contexts[g][0]];
+            shapes[g] = (e.Variates, Patches(e.ContextBars), Patches(totals[contexts[g][0]] - e.ContextBars));
+        }
+
+        foreach (var pass in Passes(shapes, s => s, s => s.Variates))
+        {
+            var (variates, context, future) = shapes[pass[0]];
+            var input = new Input(pass.Length, variates, context, future, _c.InputPatchLen);
+            var (targets, slots) = (new List<int>(), new List<int>());
             for (var j = 0; j < pass.Length; j++)
             {
-                var e = batch[pass[j]];
-                e.Series.Span.CopyTo(values.AsSpan(j * v * total, v * total));
-                if (!e.KnownFuture.IsEmpty) e.KnownFuture.Span.CopyTo(known.AsSpan(j * v, v));
-                targets[j] = e.TargetVariate;
+                var entries = contexts[pass[j]];
+                var (e, total) = (batch[entries[0]], totals[entries[0]]);
+                for (var v = 0; v < variates; v++)
+                {
+                    var row = j * variates + v;
+                    var series = e.Series.Span.Slice(v * total, total);
+                    var past = input.Context(row, e.ContextBars);
+                    Span<float> known = !e.KnownFuture.IsEmpty && e.KnownFuture.Span[v] ? input.Future(row, horizon) : [];
+                    series[..past.Length].CopyTo(past);
+                    series.Slice(past.Length, known.Length).CopyTo(known);
+                    if (LinearDetrending) input.Detrend(row, past, known, _c.LinearDetrendingThreshold);
+                }
+                foreach (var i in entries)
+                {
+                    targets.Add(j * variates + batch[i].TargetVariate);
+                    slots.Add(i);
+                }
             }
-            JointCore(pass.Length, v, total, context, horizon, values, known, targets, pass, quantiles);
+            Run(input, [.. targets], horizon, [.. slots], quantiles, null);
         }
     }
 
-    /// <summary><see cref="Forecast"/> over many OHLCVA windows, one pass per bar count.</summary>
-    /// <param name="ohlcva">One row-major <c>[L x 6]</c> window per entry, L a multiple of
-    /// the patch length.</param>
-    /// <param name="horizon">Steps ahead, shared, 1..<c>OutputPatchLen</c>.</param>
-    /// <param name="returns">Receives <c>[entry][step][quantile]</c> of cumulative return;
-    /// sized by <see cref="BatchOutputLength"/>.</param>
-    public void ForecastBatch(ReadOnlySpan<ReadOnlyMemory<float>> ohlcva, int horizon, Span<double> returns)
-    {
-        ValidateDestination(returns.Length, ohlcva.Length, horizon, nameof(returns));
-        var shapes = new (int Bars, int, int)[ohlcva.Length];
-        for (var i = 0; i < ohlcva.Length; i++)
-        {
-            ValidateBars(ohlcva[i].Length, horizon, $"ohlcva[{i}]: ");
-            shapes[i] = (ohlcva[i].Length / Channels, 0, 0);
-        }
+    public void Dispose() => model.Dispose();
 
-        foreach (var pass in Passes(shapes))
-        {
-            var bars = shapes[pass[0]].Bars;
-            var values = new float[pass.Length * bars * Channels];
-            for (var j = 0; j < pass.Length; j++)
-                ohlcva[pass[j]].Span.CopyTo(values.AsSpan(j * bars * Channels, bars * Channels));
-            BarsCore(pass.Length, bars, horizon, values, pass, returns);
-        }
-    }
+    private int Patches(int steps) => (steps + _c.InputPatchLen - 1) / _c.InputPatchLen;
 
-    /// <summary>Entry indices grouped by shape, then cut at <see cref="MaxBatchPerPass"/>.</summary>
-    private IEnumerable<int[]> Passes<TShape>(TShape[] shapes) where TShape : notnull
-        => Enumerable.Range(0, shapes.Length)
-            .GroupBy(i => shapes[i])
-            .SelectMany(g => g.Chunk(Math.Max(1, MaxBatchPerPass)));
+    /// <summary>Indices grouped by shape, since a pass can hold only one, then cut at
+    /// <see cref="MaxRowsPerPass"/>.</summary>
+    private IEnumerable<int[]> Passes<T, TShape>(T[] items, Func<T, TShape> shape, Func<T, int> rows)
+        => Enumerable.Range(0, items.Length)
+            .GroupBy(i => shape(items[i]))
+            .SelectMany(g => Entries.Passes(g, i => rows(items[i]), MaxRowsPerPass));
 
     /// <summary>
-    /// One pass over <paramref name="count"/> entries of one shape, stacked on the batch
-    /// axis. Writes entry <c>j</c> to <paramref name="destination"/> at slot <c>slots[j]</c>.
+    /// One pass. Reads row <c>targets[j]</c> at the last context patch, undoes its
+    /// normalisation, puts its line back and writes it to slot <c>slots[j]</c> of
+    /// <paramref name="destination"/>, as returns on <paramref name="anchorClose"/> when given.
     /// </summary>
-    private void JointCore(int count, int variates, int total, int contextBars, int horizon,
-        float[] series, bool[] known, int[] targets, ReadOnlySpan<int> slots, Span<double> destination)
+    private void Run(Input input, int[] targets, int horizon, ReadOnlySpan<int> slots, Span<double> destination,
+        float[]? anchorClose)
     {
-        var p = config.InputPatchLen;
-        var n = total / p;
-        var anchorPatch = contextBars / p - 1;      // last patch made entirely of observed steps
         using var scope = NewDisposeScope();
         using var _ = no_grad();
+        var (rows, patches, q) = (input.Rows, input.Patches, _c.NumQuantiles);
 
-        var values = tensor(series, [count, variates, n, p]).to(device);
-
-        // Mask the future region of every variate whose future is not supplied, and mark
-        // as target exactly those variates. Only a target has its future slots withheld,
-        // so a variate left unmarked would be handed values it should not see.
-        var masks = zeros([count, variates, n, p], ScalarType.Bool, device);
-        var isTarget = ones([count, variates, n], ScalarType.Bool, device);
-        for (var b = 0; b < count; b++)
-        for (var v = 0; v < variates; v++)
-        {
-            if (known[b * variates + v]) { isTarget[b, v] = false; continue; }
-            if (anchorPatch + 1 < n) masks[b, v, TensorIndex.Slice(anchorPatch + 1)] = true;
-        }
-
-        var logits = model.forward(values, masks, isTarget)
-            .view(count, variates, n, config.OutputPatchLen, config.NumQuantiles);
+        var values = tensor(input.Values, input.Shape).to(device);
+        var masks = tensor(input.Masks, input.Shape).to(device);
+        var logits = model.forward(values, masks, tensor(input.IsTarget, input.Shape.AsSpan(0, 3)).to(device))
+            .view(rows, patches, _c.OutputPatchLen * q);
         var (_, mu, sigma) = TimesFmPreprocess.RunningStats(
-            nan_to_num(values, 0.0).clamp(-config.ValueClip, config.ValueClip), masks);
+            nan_to_num(values, 0.0).clamp(-_c.ValueClip, _c.ValueClip), masks);
 
-        Emit(count, variates, anchorPatch, targets, logits, mu, sigma, horizon, slots, destination, null);
-    }
-
-    /// <summary>One pass over <paramref name="count"/> OHLCVA windows of one length.</summary>
-    private void BarsCore(int count, int bars, int horizon, float[] ohlcva, ReadOnlySpan<int> slots,
-        Span<double> destination)
-    {
-        var p = config.InputPatchLen;
-        var n = bars / p;
-        using var scope = NewDisposeScope();
-        using var _ = no_grad();
-
-        // (count, bars, 6) -> (count, 6, n, p): variate-major, then patched along time.
-        var values = tensor(ohlcva, [count, bars, Channels])
-            .permute(0, 2, 1).reshape(count, Channels, n, p).contiguous().to(device);
-
-        var masks = zeros([count, Channels, n, p], ScalarType.Bool, device);
-        var isTarget = ones([count, Channels, n], ScalarType.Bool, device);
-
-        var logits = model.forward(values, masks, isTarget)
-            .view(count, Channels, n, config.OutputPatchLen, config.NumQuantiles);
-
-        // The final patch carries the forecast; its running statistics undo the
-        // normalisation the model produced its output in.
-        var (_, mu, sigma) = TimesFmPreprocess.RunningStats(
-            nan_to_num(values, 0.0).clamp(-config.ValueClip, config.ValueClip), masks);
-
-        var anchors = new float[count];
-        for (var b = 0; b < count; b++) anchors[b] = ohlcva[(b * bars + bars - 1) * Channels + CloseChannel];
-        Emit(count, Channels, n - 1, Enumerable.Repeat(CloseChannel, count).ToArray(), logits, mu, sigma,
-            horizon, slots, destination, anchors);
-    }
-
-    /// <summary>Reverse RevIN on each entry's target at the anchor patch and write it out,
-    /// as returns on <paramref name="anchorClose"/> when given.</summary>
-    private void Emit(int count, int variates, int anchorPatch, int[] targets, Tensor logits, Tensor mu,
-        Tensor sigma, int horizon, ReadOnlySpan<int> slots, Span<double> destination, float[]? anchorClose)
-    {
-        var rows = tensor(targets.Select((t, b) => (long)(b * variates + t)).ToArray()).to(device);
-        var q = config.NumQuantiles;
-        var head = logits.select(2, anchorPatch).reshape(count * variates, config.OutputPatchLen, q)
-            .index_select(0, rows).to(ScalarType.Float32).cpu().contiguous().data<float>();
-        var m = mu.select(2, anchorPatch).reshape(count * variates).index_select(0, rows).cpu().data<float>();
-        var sd = sigma.select(2, anchorPatch).reshape(count * variates).index_select(0, rows).cpu().data<float>();
+        var (index, anchor) = (tensor(targets.Select(t => (long)t).ToArray()).to(device), input.ContextPatches - 1);
+        var head = logits.select(1, anchor).index_select(0, index).to(ScalarType.Float32).cpu().contiguous().data<float>();
+        var m = mu.reshape(rows, patches).select(1, anchor).index_select(0, index).cpu().data<float>();
+        var sd = sigma.reshape(rows, patches).select(1, anchor).index_select(0, index).cpu().data<float>();
 
         var block = horizon * q;
-        var stride = config.OutputPatchLen * q;
-        for (var b = 0; b < count; b++)
+        for (var j = 0; j < targets.Length; j++)
         {
-            var dst = destination.Slice(slots[b] * block, block);
-            for (var h = 0; h < horizon; h++)
-            for (var k = 0; k < q; k++)
+            var dst = destination.Slice(slots[j] * block, block);
+            var line = input.Lines[targets[j]];
+            for (var i = 0; i < block; i++)
             {
-                var value = head[b * stride + h * q + k] * sd[b] + m[b];      // reverse revin
-                dst[h * q + k] = anchorClose is null ? value : value / anchorClose[b] - 1.0;
+                var value = head[(long)j * _c.OutputPatchLen * q + i] * sd[j] + m[j] + (float)line.At(i / q + 1);
+                dst[i] = anchorClose is null ? value : value / anchorClose[j] - 1.0;
             }
         }
     }
 
-    private int ValidateJoint(int length, int variates, int contextBars, int horizon,
-        ReadOnlySpan<bool> knownFuture, int targetVariate, string where)
+    /// <summary>A straight line through a context, by steps after its last.</summary>
+    private readonly record struct Line(double Level, double Slope)
     {
-        var p = config.InputPatchLen;
-        if (variates < 1 || variates > MaxVariates)
-            throw new ArgumentOutOfRangeException(nameof(variates),
-                $"{where}variates must lie in 1..{MaxVariates}; got {variates}");
-        if (length % variates != 0)
-            throw new ArgumentException(
-                $"{where}series length {length} is not divisible by {variates} variates", "series");
-        var total = length / variates;
-
-        // The known future is gathered by rolling whole patches forward, so the series is
-        // patched and the context must end on a patch boundary, leaving at least one patch
-        // after it to roll into.
-        if (total % p != 0)
-            throw new ArgumentException(
-                $"{where}each series must hold a multiple of the patch length {p}; got {total}", "series");
-        if (contextBars % p != 0 || contextBars < p || contextBars >= total)
-            throw new ArgumentException(
-                $"{where}contextBars ({contextBars}) must be a positive multiple of the patch length {p} " +
-                $"and leave at least one patch of the {total} supplied", nameof(contextBars));
-        if (horizon > total - contextBars)
-            throw new ArgumentOutOfRangeException(nameof(horizon),
-                $"{where}horizon {horizon} exceeds the {total - contextBars} steps supplied after the context");
-        if (horizon < 1 || horizon > config.OutputPatchLen)
-            throw new ArgumentOutOfRangeException(nameof(horizon),
-                $"{where}horizon must lie in 1..{config.OutputPatchLen}");
-        if (targetVariate < 0 || targetVariate >= variates)
-            throw new ArgumentOutOfRangeException(nameof(targetVariate), $"{where}no variate {targetVariate}");
-        if (!knownFuture.IsEmpty && knownFuture.Length != variates)
-            throw new ArgumentException(
-                $"{where}knownFuture must hold {variates} flags or be empty", nameof(knownFuture));
-        if (!knownFuture.IsEmpty && knownFuture[targetVariate])
-            throw new ArgumentException(
-                $"{where}the target variate cannot be known into the future", nameof(knownFuture));
-        return total;
+        public double At(int step) => Level + Slope * step;
     }
 
-    private void ValidateBars(int length, int horizon, string where)
+    /// <summary>
+    /// The input of one pass on the patch grid. Contexts end at the forecast start, which sits
+    /// on a patch boundary, so a short first patch is padded on its left. Whatever is not
+    /// written stays masked, and a series whose future is written is not a target.
+    /// </summary>
+    private sealed class Input
     {
-        var p = config.InputPatchLen;
-        var bars = length / Channels;
-        if (length == 0 || length % Channels != 0 || bars % p != 0)
-            throw new ArgumentException(
-                $"{where}ohlcva must hold whole bars, a multiple of the patch length {p}; got {length} values", "ohlcva");
-        if (horizon < 1 || horizon > config.OutputPatchLen)
-            throw new ArgumentOutOfRangeException(nameof(horizon),
-                $"{where}horizon must lie in 1..{config.OutputPatchLen}");
-    }
+        public readonly int Rows, Patches, ContextPatches;
+        public readonly long[] Shape;
+        public readonly float[] Values;
+        public readonly bool[] Masks, IsTarget;
 
-    private void ValidateDestination(int length, int entries, int horizon, string name)
-    {
-        if (length != BatchOutputLength(entries, horizon))
-            throw new ArgumentException(
-                $"{name} must hold exactly {BatchOutputLength(entries, horizon)} elements "
-                + $"(entries x horizon x {config.NumQuantiles} quantiles); got {length}. Use {nameof(BatchOutputLength)}.",
-                name);
+        /// <summary>What <see cref="Detrend"/> took out of each row; zero where nothing.</summary>
+        public readonly Line[] Lines;
+        private readonly int _patch;
+
+        public Input(int entries, int variates, int contextPatches, int futurePatches, int patch)
+        {
+            (Rows, Patches, ContextPatches, _patch) = (entries * variates, contextPatches + futurePatches, contextPatches, patch);
+            Shape = [entries, variates, Patches, patch];
+            Values = new float[Rows * Patches * patch];
+            Masks = new bool[Values.Length];
+            IsTarget = new bool[Rows * Patches];
+            Lines = new Line[Rows];
+            Masks.AsSpan().Fill(true);
+            IsTarget.AsSpan().Fill(true);
+        }
+
+        /// <summary>The last <paramref name="steps"/> steps of a row's context, to be filled.</summary>
+        public Span<float> Context(int row, int steps) => Open((row * Patches + ContextPatches) * _patch - steps, steps);
+
+        /// <summary>The first <paramref name="steps"/> after it, for a series known into the
+        /// future.</summary>
+        public Span<float> Future(int row, int steps)
+        {
+            IsTarget.AsSpan(row * Patches, Patches).Clear();
+            return Open((row * Patches + ContextPatches) * _patch, steps);
+        }
+
+        /// <summary>Takes the least-squares line of a row's context out of it, and out of its known
+        /// future, if less than <paramref name="threshold"/> of the standard deviation is
+        /// left.</summary>
+        /// <remarks>The spread is taken about the mean. The reference takes it from the mean of the
+        /// squares, in float32, and misjudges a series that moves little beside its level.</remarks>
+        public void Detrend(int row, Span<float> context, Span<float> known, double threshold)
+        {
+            double n = context.Length, middle = (n - 1) / 2, mean = 0, tt = 0, ty = 0, yy = 0;
+            foreach (var value in context) mean += value / n;
+            for (var i = 0; i < context.Length; i++)
+            {
+                var (t, y) = (i - middle, context[i] - mean);
+                (tt, ty, yy) = (tt + t * t, ty + t * y, yy + y * y);
+            }
+            var slope = ty / tt;      // NaN for a single step, which the test below then leaves alone
+            if (!(yy - slope * ty < threshold * threshold * yy)) return;
+
+            var line = Lines[row] = new Line(mean + slope * middle, slope);
+            for (var i = 0; i < context.Length; i++) context[i] = (float)(context[i] - line.At(i + 1 - context.Length));
+            for (var i = 0; i < known.Length; i++) known[i] = (float)(known[i] - line.At(i + 1));
+        }
+
+        private Span<float> Open(int at, int steps)
+        {
+            Masks.AsSpan(at, steps).Clear();
+            return Values.AsSpan(at, steps);
+        }
     }
 }

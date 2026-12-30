@@ -23,7 +23,7 @@ public class InvariantTests
         manual_seed(7);
         var model = new T0Model(Tiny);
         model.eval();
-        return new T0Forecaster(model, Tiny, new Device(DeviceType.CPU));
+        return new T0Forecaster(model, new Device(DeviceType.CPU));
     }
 
     private const int Context = 10, Horizon = 6, Total = Context + Horizon;
@@ -167,7 +167,7 @@ public class InvariantTests
         var bars = new float[13 * 6];
         for (var i = 0; i < 13; i++)
         for (var c = 0; c < 6; c++) bars[i * 6 + c] = c < 4 ? 100f + i : 1000f;
-        var q = f.Forecast(bars, 5);
+        var q = f.Forecast(new(bars), 5);
         Assert.Equal(5, q.GetLength(0));
         Assert.Equal(Tiny.NumQuantiles, q.GetLength(1));
     }
@@ -187,11 +187,11 @@ public class InvariantTests
         Assert.Throws<ArgumentException>(() => f.ForecastJoint(s, 3, Context, Horizon, [true, false, true]));
         Assert.Throws<ArgumentException>(() => f.ForecastJoint(s, 3, Context, Horizon, [false, true]));
         Assert.Throws<ArgumentOutOfRangeException>(() => f.ForecastJoint(s, 3, Context, 0));
-        Assert.Throws<ArgumentOutOfRangeException>(() => f.ForecastJoint(s, 3, Context, T0Forecaster.MaxHorizon + 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => f.ForecastJoint(s, 3, Context, f.MaxHorizon + 1));
         Assert.Throws<ArgumentOutOfRangeException>(() => f.ForecastJoint(s, 3, Context, Horizon + 1, Known));
         Assert.Throws<ArgumentOutOfRangeException>(() => f.ForecastJoint(s, 3, 0, Horizon));
         Assert.Throws<ArgumentException>(() => f.ForecastJoint(s, 5, Context, Horizon));
-        Assert.Throws<ArgumentException>(() => f.Forecast(new float[7], 1));
+        Assert.Throws<ArgumentException>(() => f.Forecast(new(new float[7]), 1));
     }
 
     [Fact]

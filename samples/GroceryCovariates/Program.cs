@@ -7,8 +7,7 @@
 // residuals. TimesFM 3.0 instead attends over the covariates as variates, so the
 // mechanism differs and the outputs should not be expected to match.
 //
-// Either model runs through the same IQuantileForecaster call; only the layout differs,
-// because TimesFM reads the known future by rolling whole patches and t0 does not.
+// Every model runs through the same IQuantileForecaster call, on the same layout.
 //
 //   dotnet run --project samples/GroceryCovariates              # TimesFM 3.0
 //   dotnet run --project samples/GroceryCovariates -- t0-beta   # or t0-alpha
@@ -45,40 +44,16 @@ var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../
 var model = args.Length > 0 ? args[0] : "timesfm-3.0-pytorch";
 var checkpoint = Path.Combine(root, "checkpoints", model);
 
-IQuantileForecaster forecaster;
-int context, total, pad;
-if (model.StartsWith("Timestral"))
+// Timestral 5M and 28M are embedded; the rest load from a fetched directory.
+using IQuantileForecaster forecaster = model switch
 {
-    // Like t0, Timestral pads a short context itself. 5M and 28M are embedded; the larger
-    // two load from a fetched directory.
-    forecaster = model switch
-    {
-        "Timestral-5M" => TimestralForecaster.Load(Timestral5M.Instance, device),
-        "Timestral-28M" => TimestralForecaster.Load(Timestral28M.Instance, device),
-        _ => TimestralForecaster.Load(checkpoint, device),
-    };
-    (context, total, pad) = (observed, observed + horizon, 0);
-    Console.WriteLine($"{model} on {device.type}: {observed} days observed, {horizon} forecast\n");
-}
-else if (model.StartsWith("t0"))
-{
-    // t0 left-pads a short context onto its patch grid itself, and masks the padding.
-    forecaster = T0Forecaster.Load(checkpoint, device);
-    (context, total, pad) = (observed, observed + horizon, 0);
-    Console.WriteLine($"{model} on {device.type}: {observed} days observed, {horizon} forecast\n");
-}
-else
-{
-    // TimesFM patches 32 steps at a time and reads the known future by rolling whole
-    // patches forward, so the context must fill one patch and the horizon must sit in the
-    // next. Seven days is far below that granularity: the observed week is left-padded to
-    // fill a patch, and the forecast week occupies the one after it.
-    var timesFm = TimesFmForecaster.Load(checkpoint, device);
-    var patch = timesFm.Config.InputPatchLen;
-    (forecaster, context, total, pad) = (timesFm, patch, 2 * patch, patch - observed);
-    Console.WriteLine($"{model} on {device.type}: {observed} days observed, {horizon} forecast; "
-                      + $"padded to {context} context + {patch} horizon patch (patch length {patch})\n");
-}
+    "Timestral-5M" => TimestralForecaster.Load(Timestral5M.Instance, device),
+    "Timestral-28M" => TimestralForecaster.Load(Timestral28M.Instance, device),
+    _ when model.StartsWith("Timestral") => TimestralForecaster.Load(checkpoint, device),
+    _ when model.StartsWith("t0") => T0Forecaster.Load(checkpoint, device),
+    _ => TimesFmForecaster.Load(checkpoint, device),
+};
+Console.WriteLine($"{model} on {device.type}: {observed} days observed, {horizon} forecast\n");
 
 var quantiles = forecaster.Quantiles;
 var (lo, mid, hi) = (Level(0.1), Level(0.5), Level(0.9));
@@ -87,18 +62,14 @@ foreach (var (name, sales, promotion) in products)
 {
     // Variate 0 is the target; the rest are known through the horizon. Order is
     // arbitrary — the model has no variate identity and infers relations from values.
-    const int variates = 4;
+    const int variates = 4, total = observed + horizon;
     var series = new float[variates * total];
-    for (var t = 0; t < observed + horizon; t++)
-    {
-        var i = pad + t;
-        series[0 * total + i] = t < observed ? sales[t] : 0f;
-        series[1 * total + i] = temperature[t];
-        series[2 * total + i] = promotion[t];
-        series[3 * total + i] = weekday[t];
-    }
+    sales.CopyTo(series, 0);
+    temperature.CopyTo(series, 1 * total);
+    promotion.CopyTo(series, 2 * total);
+    weekday.CopyTo(series, 3 * total);
 
-    var q = forecaster.ForecastJoint(series, variates, context, horizon,
+    var q = forecaster.ForecastJoint(series, variates, observed, horizon,
         knownFuture: [false, true, true, true], targetVariate: 0);
 
     Console.WriteLine($"{name}  (observed: {string.Join(", ", sales)})");

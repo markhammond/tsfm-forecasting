@@ -1,10 +1,9 @@
 namespace Tsfm.Forecasting;
 
 /// <summary>
-/// A single-network checkpoint: <c>config.json</c> beside <c>model.safetensors</c>. The
-/// tokenizer-free counterpart of <see cref="ICheckpoint"/>, for models that read values
-/// directly. Streams, not paths: an embedded resource is located by the runtime rather
-/// than by configuration.
+/// One network's pre-trained weights: <c>config.json</c> beside <c>model.safetensors</c>.
+/// Streams, not paths: an embedded resource is located by the runtime rather than by
+/// configuration.
 /// </summary>
 public interface IModelWeights
 {
@@ -47,32 +46,32 @@ public sealed class DirectoryWeights : IModelWeights
     public string ModelConfigJson => File.ReadAllText(Path.Combine(_dir, "config.json"));
 }
 
-/// <summary>Weights carried as embedded resources. Derived types supply the assembly and
-/// resource names.</summary>
-public abstract class EmbeddedWeights : IModelWeights
+/// <summary>Weights carried as embedded resources.</summary>
+/// <param name="host">The assembly that carries them.</param>
+/// <param name="name">Repository name and revision, for provenance.</param>
+/// <param name="modelResource">Resource holding the safetensors payload.</param>
+/// <param name="modelConfigResource">Resource holding <c>config.json</c>.</param>
+public class EmbeddedWeights(System.Reflection.Assembly host, string name, string modelResource, string modelConfigResource)
+    : IModelWeights
 {
-    protected abstract System.Reflection.Assembly Host { get; }
-    protected abstract string ModelResource { get; }
-    protected abstract string ModelConfigResource { get; }
+    public string Name => name;
 
-    public abstract string Name { get; }
+    public override string ToString() => name;
 
-    public override string ToString() => Name;
-
-    public Stream OpenModel() => Open(ModelResource);
+    public Stream OpenModel() => Open(modelResource);
 
     public string ModelConfigJson
     {
         get
         {
-            using var reader = new StreamReader(Open(ModelConfigResource));
+            using var reader = new StreamReader(Open(modelConfigResource));
             return reader.ReadToEnd();
         }
     }
 
     private Stream Open(string resource)
-        => Host.GetManifestResourceStream(resource)
+        => host.GetManifestResourceStream(resource)
            ?? throw new InvalidOperationException(
-               $"resource '{resource}' missing from {Host.GetName().Name}; " +
+               $"resource '{resource}' missing from {host.GetName().Name}; " +
                "the weights assembly was built without its payload");
 }

@@ -31,7 +31,7 @@ dotnet pack -c Release --nologo -o "$OUT"
 echo; echo "== verify"
 ./scripts/verify-packages.sh "$OUT"
 
-# Each package depends on the exact version of its parent, and nuget.org takes minutes to
+# Each package depends on its parent at this version or later, and nuget.org takes minutes to
 # index an upload, so parents must be uploaded (and indexed) before their dependants.
 order=(
   Tsfm.Forecasting

@@ -25,8 +25,10 @@ Changes to the derived work, as required by Apache-2.0 section 4(b):
   - The inference path is translated from Python/PyTorch to C#/TorchSharp: the
     patch embedding residual block, the mixing transformer stack (sequence
     attention, variate attention, feed-forward), the quantile output head, and
-    the preprocessing around them — cumulative running statistics, RevIN,
-    future-covariate rolling and the wrap mask.
+    the preprocessing around them — linear detrending, cumulative running
+    statistics, RevIN, future-covariate rolling and the wrap mask.
+  - Whether to detrend is judged by the spread about the mean, in float64; the
+    reference takes the spread from the mean of the squares, in float32.
   - Training, fine-tuning, batching APIs, the decode cache and iterative CPM
     RevIN refinement are not ported.
   - Attention runs through TorchSharp's scaled_dot_product_attention, which has

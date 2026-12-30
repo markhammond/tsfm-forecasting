@@ -17,9 +17,9 @@ var fixture = Env("KRONOS_FIXTURE");
 var device = new Device(Environment.GetEnvironmentVariable("KRONOS_DEVICE") ?? "cpu");
 
 using var _ = no_grad();
-var checkpoint = new DirectoryCheckpoint(mdlDir, tokDir);
-var tok = KronosTokenizerEncoder.FromCheckpoint(checkpoint, device);
-var mdl = KronosModel.FromCheckpoint(checkpoint, device);
+var weights = new KronosWeights(new DirectoryWeights(mdlDir), new DirectoryWeights(tokDir), MaxContext: 512);
+var tok = KronosTokenizerEncoder.FromCheckpoint(weights.Tokenizer, device);
+var mdl = KronosModel.FromCheckpoint(weights.Model, device);
 using var fx = Safetensors.Load(fixture);
 Tensor E(string n) => fx.Get(n).to(device);
 
@@ -73,42 +73,33 @@ if (engineFixture is not null)
     var times = ef.Get("bar_time_ms");
     var expLean = ef.Get("lean");
 
-    using var engine = KronosForecaster.Load(checkpoint, device);
+    // Greedy, and one step: a single path, whose return every quantile reports.
+    using var engine = KronosForecaster.Load(weights, device);
+    (engine.Rollouts, engine.Temperature) = (1, 0f);
+    const int context = 384;
     var bars = raw.reshape(-1).to(ScalarType.Float32).data<float>().ToArray();
     var ts = times.data<long>().ToArray();
-    var rows = KronosForecaster.OutputCount(ts.Length, 384);
+    BarSeries[] windows = [.. Enumerable.Range(0, ts.Length - context + 1).Select(i => new BarSeries(
+        bars.AsMemory(i * BarSeries.Channels, context * BarSeries.Channels), ts.AsMemory(i, context)))];
+    float[] Leans(bool cached)
+    {
+        engine.KeyValueCache = cached;
+        var returns = new double[engine.BatchOutputLength(windows.Length, 1)];
+        engine.ForecastBatch(windows, 1, returns);
+        return [.. Enumerable.Range(0, windows.Length).Select(i => (float)returns[i * engine.Quantiles.Count])];
+    }
 
-    var leanBuf = new float[rows];
-    var upBuf = new int[rows];
-    var dispBuf = new float[rows];
-
-    // The published-factor path passes an EMPTY dispersion span, so exercise that shape
-    // here — it is the one the indicator actually uses, and a contract mismatch on it
-    // degrades every bar to the neutral state rather than throwing anywhere visible.
-    var okHot = engine.Infer(bars, ts, leanBuf, upBuf, Span<float>.Empty,
-        contextBars: 384, horizon: 1, rollouts: 1, greedy: true, temperature: 1f, topP: 1f, batch: 8);
-    var hotLean = (float[])leanBuf.Clone();
-
-    // ...then the diagnostic shape, which must agree with it bar for bar.
-    var okTrace = engine.Infer(bars, ts, leanBuf, upBuf, dispBuf,
-        contextBars: 384, horizon: 1, rollouts: 1, greedy: true, temperature: 1f, topP: 1f, batch: 8);
-
-    var shapesAgree = okHot && okTrace;
-    for (var i = 0; i < rows; i++) shapesAgree &= hotLean[i].Equals(leanBuf[i]);
-    Console.WriteLine($"{"  -> empty vs full dispersion",-26} {(shapesAgree ? "identical" : "DIVERGED"),12}");
-    ok &= shapesAgree;
-
-    var res = new { Lean = leanBuf };
+    var lean = Leans(cached: false);      // the reference has no cache
     var n = (int)expLean.numel();
     var e = expLean.data<float>().ToArray();
     float worstAbs = 0, worstRel = 0;
     var signAgree = 0;
     for (var i = 0; i < n; i++)
     {
-        var d = Math.Abs(res.Lean[i] - e[i]);
+        var d = Math.Abs(lean[i] - e[i]);
         worstAbs = Math.Max(worstAbs, d);
         if (Math.Abs(e[i]) > 1e-9f) worstRel = Math.Max(worstRel, d / Math.Abs(e[i]));
-        if (Math.Sign(res.Lean[i]) == Math.Sign(e[i])) signAgree++;
+        if (Math.Sign(lean[i]) == Math.Sign(e[i])) signAgree++;
     }
     // Relative error is not the right yardstick: it is dominated by the leans nearest
     // zero and says nothing about whether a band could move. The decision scale is the
@@ -119,6 +110,11 @@ if (engineFixture is not null)
     Console.WriteLine($"{"  -> sign agreement",-26} {signAgree,12}/{n,-11}");
     Console.WriteLine($"{"  -> headroom vs dead-band",-26} {deadBand / Math.Max(worstAbs, 1e-30f),12:N0}x");
     ok &= signAgree == n && worstAbs < deadBand / 100f;
+
+    var cached = Leans(cached: true);
+    var worstCached = Enumerable.Range(0, n).Max(i => Math.Abs(cached[i] - e[i]));
+    Console.WriteLine($"{"  -> with key-value cache",-26} {worstCached,12:E3}");
+    ok &= worstCached < deadBand / 100f;
 }
 
 Console.WriteLine(ok ? "\nFULL PARITY OK" : "\n*** PARITY FAILED ***");

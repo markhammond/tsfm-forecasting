@@ -6,10 +6,10 @@ using static TorchSharp.torch;
 namespace Tsfm.Forecasting.TimesFm.IntegrationTests;
 
 /// <summary>
-/// Covers <see cref="TimesFmForecaster.ForecastJoint"/>.
+/// Joint forecasts from the published checkpoint.
 ///
-/// <para>Gated on the checkpoint being present and therefore vacuous in CI: the TimesFM
-/// weights are ~1.2 GB and non-commercially licensed, so they are never fetched there.
+/// <para>Skipped where the checkpoint is absent, and so in CI: the TimesFM weights are
+/// ~1.2 GB and non-commercially licensed, so they are never fetched there.
 /// Fetch them with scripts/fetch-timesfm-checkpoint.sh to run these locally.</para>
 /// </summary>
 public class JointForecastTests(ITestOutputHelper output)
@@ -20,21 +20,22 @@ public class JointForecastTests(ITestOutputHelper output)
         Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../..")),
         "checkpoints", "timesfm-3.0-pytorch");
 
-    private static bool Available => File.Exists(Path.Combine(CheckpointDir, "model.safetensors"));
-
-    private TimesFmForecaster? Load()
+    /// <summary>A test that needs the weights: reported as skipped where they are absent.</summary>
+    private sealed class CheckpointFactAttribute : FactAttribute
     {
-        if (Available) return TimesFmForecaster.Load(CheckpointDir, new Device("cpu"));
-        output.WriteLine("checkpoint absent — vacuous");
-        return null;
+        public CheckpointFactAttribute()
+        {
+            if (!File.Exists(Path.Combine(CheckpointDir, "model.safetensors")))
+                Skip = "no weights: see scripts/fetch-timesfm-checkpoint.sh";
+        }
     }
 
     /// <summary>The whole point of the feature: values supplied for a known-future variate
     /// must reach the model. If they did not, the two forecasts would coincide.</summary>
-    [Fact]
+    [CheckpointFact]
     public void KnownFutureValuesChangeTheForecast()
     {
-        var f = Load(); if (f is null) return;
+        var f = TimesFmForecaster.Load(CheckpointDir, new Device("cpu"));
 
         var (rising, falling) = (Series(driverFuture: +40f), Series(driverFuture: -40f));
         var a = f.ForecastJoint(rising, Variates, Patch, Horizon, [false, true, true]);
@@ -49,10 +50,10 @@ public class JointForecastTests(ITestOutputHelper output)
 
     /// <summary>Marking a variate known but leaving its future unchanged must not move the
     /// forecast — otherwise the previous test could pass on noise alone.</summary>
-    [Fact]
+    [CheckpointFact]
     public void IdenticalInputGivesIdenticalForecast()
     {
-        var f = Load(); if (f is null) return;
+        var f = TimesFmForecaster.Load(CheckpointDir, new Device("cpu"));
 
         var s = Series(driverFuture: +40f);
         var a = f.ForecastJoint(s, Variates, Patch, Horizon, [false, true, true]);
@@ -63,10 +64,10 @@ public class JointForecastTests(ITestOutputHelper output)
             Assert.Equal(a[h, q], b[h, q], 6);
     }
 
-    [Fact]
+    [CheckpointFact]
     public void QuantilesAreOrderedAndFinite()
     {
-        var f = Load(); if (f is null) return;
+        var f = TimesFmForecaster.Load(CheckpointDir, new Device("cpu"));
 
         var q = f.ForecastJoint(Series(0f), Variates, Patch, Horizon, [false, true, true]);
         for (var h = 0; h < Horizon; h++)
@@ -80,10 +81,10 @@ public class JointForecastTests(ITestOutputHelper output)
 
     /// <summary>The limit is the checkpoint's own declaration, not a constant of the
     /// architecture — so assert it comes from the config rather than a literal.</summary>
-    [Fact]
+    [CheckpointFact]
     public void MaxVariatesComesFromTheCheckpoint()
     {
-        var f = Load(); if (f is null) return;
+        var f = TimesFmForecaster.Load(CheckpointDir, new Device("cpu"));
         Assert.Equal(32, f.MaxVariates);          // what TimesFM 3.0 declares
         Assert.Equal(f.Config.MaxVariates, f.MaxVariates);
 
@@ -92,24 +93,32 @@ public class JointForecastTests(ITestOutputHelper output)
         Assert.Contains(f.MaxVariates.ToString(), ex.Message);
     }
 
-    [Fact]
+    [CheckpointFact]
     public void TargetCannotBeMarkedKnownIntoTheFuture()
     {
-        var f = Load(); if (f is null) return;
+        var f = TimesFmForecaster.Load(CheckpointDir, new Device("cpu"));
         var ex = Assert.Throws<ArgumentException>(() => f.ForecastJoint(
             Series(0f), Variates, Patch, Horizon, [true, true, true]));
         Assert.Contains("target", ex.Message, StringComparison.OrdinalIgnoreCase);
     }
 
-    [Fact]
-    public void ContextMustFillWholePatchesAndLeaveRoom()
+    /// <summary>Seven days of context and seven known ahead, as they come: no caller-side
+    /// padding, and nothing read from the steps that are missing.</summary>
+    [CheckpointFact]
+    public void AContextNeedNotFillAPatch()
     {
-        var f = Load(); if (f is null) return;
-        // Not a multiple of the patch length.
-        Assert.Throws<ArgumentException>(() => f.ForecastJoint(
-            Series(0f), Variates, Patch - 1, Horizon, [false, true, true]));
-        // Leaves no patch to roll the known future from.
-        Assert.Throws<ArgumentException>(() => f.ForecastJoint(
+        var f = TimesFmForecaster.Load(CheckpointDir, new Device("cpu"));
+        float[] s = [30, 31, 29, 30, 32, 30, 31, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0];
+        var q = f.ForecastJoint(s, 2, 7, 7, [false, true]);
+        var mid = q.GetLength(1) / 2;
+        for (var h = 0; h < 7; h++) Assert.InRange(q[h, mid], 25, 36);
+    }
+
+    [CheckpointFact]
+    public void AKnownVariateMustReachTheHorizon()
+    {
+        var f = TimesFmForecaster.Load(CheckpointDir, new Device("cpu"));
+        Assert.Throws<ArgumentOutOfRangeException>(() => f.ForecastJoint(
             Series(0f), Variates, Patch * 2, Horizon, [false, true, true]));
     }
 

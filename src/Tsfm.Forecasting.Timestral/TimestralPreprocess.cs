@@ -24,8 +24,8 @@ public static class TimestralPreprocess
     {
         using var scope = NewDisposeScope();
         var device = values.device;
-        var x = values.to(ScalarType.Float64, CPU);
-        var w = observed.to(ScalarType.Float64, CPU);
+        var x = values.cpu().to(ScalarType.Float64);
+        var w = observed.cpu().to(ScalarType.Float64);
 
         var den = w.cumsum(-1).clamp_min(1.0);
         var means = (w * x).cumsum(-1) / den;

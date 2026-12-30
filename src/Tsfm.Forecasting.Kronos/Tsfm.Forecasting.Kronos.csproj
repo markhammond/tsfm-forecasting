@@ -12,7 +12,10 @@
     </PropertyGroup>
 
     <ItemGroup>
+        <InternalsVisibleTo Include="Tsfm.Forecasting.Tests" />
         <InternalsVisibleTo Include="Tsfm.Forecasting.Kronos.Tests" />
+        <InternalsVisibleTo Include="Tsfm.Forecasting.Kronos.IntegrationTests" />
+        <InternalsVisibleTo Include="Tsfm.Forecasting.Kronos.Parity" />
     </ItemGroup>
 
     <ItemGroup>
@@ -24,6 +27,7 @@
 
 
     <ItemGroup>
+        <Compile Include="..\Shared\Entries.cs" Link="Entries.cs" />
         <ProjectReference Include="..\Tsfm.Forecasting\Tsfm.Forecasting.csproj" />
     </ItemGroup>
 
