@@ -248,10 +248,10 @@ public sealed class TimestralForecaster(TimestralModel model, Device device, str
         var loc0 = loc.select(1, loc.shape[1] - 1);
         var scale0 = scale.select(1, scale.shape[1] - 1);
 
-        var median = quantiles.select(-1, _c.MedianIndex).to(ScalarType.Float64).cpu().data<double>().ToArray();
-        var l0 = loc0.to(ScalarType.Float64).cpu().data<double>().ToArray();
-        var s0 = scale0.to(ScalarType.Float64).cpu().data<double>().ToArray();
-        var x = context.to(ScalarType.Float64).cpu().data<double>().ToArray();
+        var median = quantiles.select(-1, _c.MedianIndex).cpu().to(ScalarType.Float64).data<double>().ToArray();
+        var l0 = loc0.cpu().to(ScalarType.Float64).data<double>().ToArray();
+        var s0 = scale0.cpu().to(ScalarType.Float64).data<double>().ToArray();
+        var x = context.cpu().to(ScalarType.Float64).data<double>().ToArray();
         var w = observed.cpu().data<bool>().ToArray();
 
         var width = (int)context.shape[1];
