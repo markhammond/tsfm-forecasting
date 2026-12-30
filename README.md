@@ -431,8 +431,9 @@ and let every position attend to its own future; and the reference leaves
 `QK^T / sqrt(d)`.
 
 **t0.** Every stage — scaling, attention masks, patch embedding, each layer, the
-quantile head, the rescale — agrees with `tfc-t0` 0.6.0 to float32 rounding: masks and
-scaling are bit-exact, layers within 6e-7 relative, forecasts within 5e-7. Each stage is
+quantile head, the rescale — agrees with `tfc-t0` 0.6.0 to float32 rounding: masks are
+exact, layers within 6e-7 relative, and forecasts within 6e-7 on CPU and 4e-6 on Metal.
+Scaling is bit-exact on CPU and within 6e-6 on Metal. Each stage is
 fed the reference's previous output, so a fault cannot hide behind an earlier one. The
 end-to-end cases include the quickstart notebook's own examples: on the electricity-price
 series, t0-beta's median misses the truth by 6.522 without covariates and 2.067 with them
@@ -443,9 +444,10 @@ QK norm precedes the rotation, where TimesFM's follows it; and a padding patch h
 to attend to, so attention must return zero there, not NaN, or every row reading it is
 poisoned.
 
-**Timestral.** All four sizes agree with `mistralai/timestral` 1.0.0 stage by stage:
-scaling, masks and positions bit-exact, every other stage within 1.5e-6 relative, and
-forecasts within 9e-7 — with the forecaster's defaults and with them off, and including the covariate path,
+**Timestral.** All four sizes agree with `mistralai/timestral` 1.0.0 stage by stage. Masks
+and positions are exact, and scaling is bit-exact on CPU. For 5M and 28M, the other stages
+are within 2e-6 relative on CPU and 1.2e-5 on Metal, and forecasts within 3e-6 and 5e-6 —
+with the forecaster's defaults and with them off, and including the covariate path,
 the refine frame and the electricity-price and M4 examples shared with t0. The reference
 builds a decoder token for every patch of the window and discards those before the
 horizon; the port builds only the horizon's, which is exact because the discarded ones
