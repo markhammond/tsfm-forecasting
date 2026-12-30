@@ -101,7 +101,7 @@ public sealed class KronosForecaster : IDisposable
     /// rather than treated as absent.</para>
     /// </param>
     /// <param name="barTimeMs">Close time per bar, Unix milliseconds, <c>[L]</c>. Cadence
-    /// is taken from the spacing, so no interval need be passed.</param>
+    /// is taken from the first spacing, so no interval need be passed.</param>
     /// <param name="lean">Receives <c>L − K + 1</c> medians of the projected mean return
     /// over the horizon, relative to the anchor close. Caller-allocated.</param>
     /// <param name="upCount">Receives the number of rollouts that finished positive.
@@ -119,14 +119,21 @@ public sealed class KronosForecaster : IDisposable
     /// <param name="seriesKey">Identifies the series to <see cref="Seed"/>. The default policy
     /// ignores it; <see cref="SamplingSeeds.PerSeries"/> needs a distinct, stable key per
     /// instrument — a symbol hash, say.</param>
-    /// <returns><c>L − K + 1</c> rows, the last anchored on the final bar. Forward
-    /// timestamps are extrapolated from the bar interval, so no trailing bars are consumed.</returns>
+    /// <param name="futureTimeMs">Close times of the <paramref name="horizon"/> bars after the
+    /// last, for a market that closes: the reference's <c>y_timestamp</c>. A window that ends
+    /// before the series does takes the times of the bars that follow it, so only pass this
+    /// where bar times are known in advance. Empty, forecast bars are spaced by the series'
+    /// first interval, through nights, weekends and holidays. The time of a forecast bar counts
+    /// from the second step on.</param>
+    /// <returns><c>L − K + 1</c> rows, the last anchored on the final bar. No trailing bars
+    /// are consumed.</returns>
     /// <remarks>Not thread safe.</remarks>
     public bool Infer(ReadOnlySpan<float> ohlcva, ReadOnlySpan<long> barTimeMs,
         Span<float> lean, Span<int> upCount, Span<float> dispersion,
         int contextBars, int horizon, int rollouts, bool greedy,
-        float temperature, float topP, int batch = 8, long seriesKey = 0)
-        => InferCore(ohlcva, barTimeMs, lean, upCount, dispersion, default, null,
+        float temperature, float topP, int batch = 8, long seriesKey = 0,
+        ReadOnlySpan<long> futureTimeMs = default)
+        => InferCore(ohlcva, barTimeMs, futureTimeMs, lean, upCount, dispersion, default, null,
             contextBars, horizon, rollouts, greedy, temperature, topP, batch, seriesKey);
 
     // CS1573 does not expand <inheritdoc>, though the IDE does, so the shared parameters
@@ -161,8 +168,9 @@ public sealed class KronosForecaster : IDisposable
     public bool InferPath(ReadOnlySpan<float> ohlcva, ReadOnlySpan<long> barTimeMs,
         Span<float> lean, Span<int> upCount, Span<float> dispersion, Span<float> path,
         int contextBars, int horizon, int rollouts, bool greedy,
-        float temperature, float topP, RolloutAggregator? aggregate = null, int batch = 8, long seriesKey = 0)
-        => InferCore(ohlcva, barTimeMs, lean, upCount, dispersion, path,
+        float temperature, float topP, RolloutAggregator? aggregate = null, int batch = 8, long seriesKey = 0,
+        ReadOnlySpan<long> futureTimeMs = default)
+        => InferCore(ohlcva, barTimeMs, futureTimeMs, lean, upCount, dispersion, path,
             aggregate ?? RolloutAggregators.Mean,
             contextBars, horizon, rollouts, greedy, temperature, topP, batch, seriesKey);
 #pragma warning restore CS1573
@@ -209,6 +217,8 @@ public sealed class KronosForecaster : IDisposable
             if (t < contextBars)
                 throw new ArgumentException(
                     $"series[{i}]: {t} bars cannot fill a context of {contextBars}", nameof(series));
+            CheckFuture(series[i].FutureTimeMs.Span, series[i].BarTimeMs.Span, horizon,
+                $"series[{i}]: {nameof(KronosSeries.FutureTimeMs)}", nameof(series));
         }
         Drive(new Windows(series, contextBars), series.Length, lean, upCount, dispersion, path,
             path.IsEmpty ? null : aggregate ?? RolloutAggregators.Mean,
@@ -216,7 +226,7 @@ public sealed class KronosForecaster : IDisposable
     }
 #pragma warning restore CS1573
 
-    private bool InferCore(ReadOnlySpan<float> ohlcva, ReadOnlySpan<long> barTimeMs,
+    private bool InferCore(ReadOnlySpan<float> ohlcva, ReadOnlySpan<long> barTimeMs, ReadOnlySpan<long> futureTimeMs,
         Span<float> lean, Span<int> upCount, Span<float> dispersion, Span<float> path,
         RolloutAggregator? aggregate,
         int contextBars, int horizon, int rollouts, bool greedy,
@@ -228,9 +238,28 @@ public sealed class KronosForecaster : IDisposable
 
         var count = OutputCount(length, contextBars);
         if (contextBars <= MaxContext && count <= 0) return false;
-        Drive(new Windows(ohlcva, barTimeMs, contextBars, seriesKey), count, lean, upCount, dispersion, path, aggregate,
+        if (count > 0) CheckFuture(futureTimeMs, barTimeMs, horizon, nameof(futureTimeMs), nameof(futureTimeMs));
+        Drive(new Windows(ohlcva, barTimeMs, futureTimeMs, contextBars, seriesKey), count, lean, upCount, dispersion, path, aggregate,
             contextBars, horizon, rollouts, greedy, temperature, topP, batch);
         return true;
+    }
+
+    /// <summary>Given times must be one per step and run on from the last bar.</summary>
+    private static void CheckFuture(ReadOnlySpan<long> future, ReadOnlySpan<long> times, int horizon,
+        string what, string argument)
+    {
+        if (future.IsEmpty) return;
+        if (future.Length != horizon)
+            throw new ArgumentException(
+                $"{what} must hold one time for each of the {horizon} bars forecast, or be empty; got {future.Length}.",
+                argument);
+        var last = times[^1];
+        foreach (var t in future)
+        {
+            if (t <= last)
+                throw new ArgumentException($"{what} must run on from the last bar, each time later than the one before.", argument);
+            last = t;
+        }
     }
 
     /// <summary>Evaluate <paramref name="count"/> windows, <paramref name="batch"/> per
@@ -320,15 +349,17 @@ public sealed class KronosForecaster : IDisposable
     {
         private readonly ReadOnlySpan<float> _ohlcva;
         private readonly ReadOnlySpan<long> _times;
+        private readonly ReadOnlySpan<long> _future;
         private readonly ReadOnlySpan<KronosSeries> _series;
         private readonly int _k;
         private readonly bool _many;
         private readonly long _key;
 
-        public Windows(ReadOnlySpan<float> ohlcva, ReadOnlySpan<long> times, int k, long key)
+        public Windows(ReadOnlySpan<float> ohlcva, ReadOnlySpan<long> times, ReadOnlySpan<long> future, int k, long key)
         {
             _ohlcva = ohlcva;
             _times = times;
+            _future = future;
             _k = k;
             _key = key;
         }
@@ -346,9 +377,12 @@ public sealed class KronosForecaster : IDisposable
 
         public int Origin(int i) => _many ? _series[i].BarTimeMs.Length - _k : i;
 
-        /// <summary>Bar interval, from the series' first spacing.</summary>
         public long SeriesKey(int i) => _many ? _series[i].SeriesKey : _key;
 
+        /// <summary>Times of the bars after the series' last, or empty to extrapolate.</summary>
+        public ReadOnlySpan<long> Future(int i) => _many ? _series[i].FutureTimeMs.Span : _future;
+
+        /// <summary>Bar interval, from the series' first spacing.</summary>
         public long StepMs(int i)
         {
             var t = Times(i);
@@ -376,16 +410,21 @@ public sealed class KronosForecaster : IDisposable
             var ohlcva = source.Ohlcva(start + w);
             var times = source.Times(start + w);
             var origin = source.Origin(start + w);
+            var future = source.Future(start + w);
             var stepMs = source.StepMs(start + w);
             NormaliseWindow(ohlcva, origin, k, mean.AsSpan(w * Channels, Channels), scale.AsSpan(w * Channels, Channels));
             anchor[w] = ohlcva[(origin + k - 1) * Channels + 3];               // close of the anchor bar
 
-            // Calendar stamps for the window and its extrapolated horizon, written once and
-            // shared by every rollout.
+            // Calendar stamps for the window and its horizon, written once and shared by every
+            // rollout. Given times run on from the series' last bar, not the window's.
             var first = stamp.AsSpan(w * copies * (k + h) * 5, (k + h) * 5);
             for (var t = 0; t < k; t++) WriteStamp(first, t, times[origin + t]);
-            for (var j = 0; j < h; j++)                                  // forward stamps: extrapolated
-                WriteStamp(first, k + j, times[origin + k - 1] + stepMs * (j + 1));
+            for (var j = 0; j < h; j++)
+            {
+                var next = origin + k + j;
+                WriteStamp(first, k + j, future.IsEmpty ? times[origin + k - 1] + stepMs * (j + 1)
+                    : next < times.Length ? times[next] : future[next - times.Length]);
+            }
 
             for (var r = 0; r < copies; r++)
             {
@@ -621,7 +660,13 @@ public sealed class KronosForecaster : IDisposable
 /// <param name="SeriesKey">Identifies the series to <see cref="KronosForecaster.Seed"/>;
 /// ignored by the default policy. Keep it stable across calls — a symbol hash, not a batch
 /// index — or a series' draws change with the company it is batched in.</param>
-public readonly record struct KronosSeries(ReadOnlyMemory<float> Ohlcva, ReadOnlyMemory<long> BarTimeMs, long SeriesKey = 0);
+public readonly record struct KronosSeries(ReadOnlyMemory<float> Ohlcva, ReadOnlyMemory<long> BarTimeMs, long SeriesKey = 0)
+{
+    /// <summary>Close times of the bars to forecast, one per step of the horizon, for a market
+    /// that closes. Empty, they are spaced by the series' first interval; see
+    /// <see cref="KronosForecaster.Infer"/>.</summary>
+    public ReadOnlyMemory<long> FutureTimeMs { get; init; }
+}
 
 /// <summary>A sampling seed for one window, from its anchor bar's close time and its
 /// series key. Must be a pure function: draws are reproduced from it.</summary>

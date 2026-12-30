@@ -83,6 +83,23 @@ forbidden from reading its environment. Buffers are caller-supplied and sized fr
 `OutputCount`; a mismatch throws with the expected count rather than silently
 misaligning every row.
 
+### Markets that close
+
+By default forecast bars are spaced by the first interval of the series, which suits a market
+that never closes. On daily stock bars it puts them on weekends, and three days apart when the
+series starts on a Friday. Pass the real close times instead, as the reference's `y_timestamp`:
+
+```csharp
+forecaster.InferPath(ohlcva, barTimeMs, lean, upCount, dispersion: default, path,
+    contextBars: 384, horizon: 5, rollouts: 30, greedy: false, temperature: 1f, topP: 1f,
+    futureTimeMs: nextFiveCloses);                       // one per step
+
+KronosSeries[] series = [new(ohlcva, barTimeMs) { FutureTimeMs = nextFiveCloses }];   // InferBatch
+```
+
+A window that ends before the series does takes the times of the bars that follow it. The model
+reads a forecast bar's time only when it goes on to the next, so one bar ahead nothing changes.
+
 ## TimesFM — bring your own weights
 
 > **The weights are not open source and are not distributed here.** TimesFM 3.0

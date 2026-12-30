@@ -15,6 +15,9 @@
   the end of the batch.
 - Tests cover every step's logits against the full pass on tiny random-init models, so they
   bite in CI without weights, and whole paths on Kronos-mini.
+- `futureTimeMs:` on `Infer` and `InferPath`, and `KronosSeries.FutureTimeMs`: the close times
+  of the forecast bars, as the reference's `y_timestamp`, for markets that close. Left out,
+  they are spaced by the series' first interval, as before.
 
 ## 0.2.0
 
