@@ -155,9 +155,15 @@ costs no more than a point forecast. Every OHLCVA channel is supplied as a varia
 marked a target: preprocessing masks future covariate slots only for target variates, so
 a channel left non-target would be handed its own future values.
 
-Not ported, and so different from the reference forecaster: it fits a line to a strongly
-trending context and forecasts what is left (`use_linear_detrending` in the checkpoint's
-config), interpolates missing values, and goes past 64 steps by stitching.
+As the reference forecaster does, `ForecastJoint` takes the straight line out of a series that
+mostly follows one, and puts it back on the forecast (`LinearDetrending`, on). That helps a
+series that keeps to its line. A price does not: in the 17 to 26% of windows where the line
+applied, it raised the quantile loss over 64 steps by 17 to 35% on Bitcoin and by about 9% on
+daily stock bars. So bars are never detrended, and a joint forecast of a price is better with
+`LinearDetrending = false`.
+
+Not ported, and so different from the reference forecaster: it interpolates missing values, and
+goes past 64 steps by stitching.
 
 ## t0 — open weights, fetched
 

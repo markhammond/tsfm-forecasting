@@ -23,7 +23,8 @@ public class BatchTests
 
     private static readonly TimesFmConfig Tiny = new(
         InputPatchLen: 8, OutputPatchLen: 16, Quantiles: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
-        NumLayers: 2, ModelDims: 32, NumHeads: 4, UseVariateAttention: true, MaxVariates: 8, ValueClip: 1000);
+        NumLayers: 2, ModelDims: 32, NumHeads: 4, UseVariateAttention: true, MaxVariates: 8, ValueClip: 1000,
+        UseLinearDetrending: true, LinearDetrendingThreshold: 0.5);
 
     private static TimesFmForecaster Forecaster(int maxRowsPerPass)
     {
@@ -33,11 +34,12 @@ public class BatchTests
         return new TimesFmForecaster(model, new Device("cpu")) { MaxRowsPerPass = maxRowsPerPass };
     }
 
+    /// <summary>Series about lines of their own, for a batch to keep apart.</summary>
     private static JointSeries Entry(int variates, int total, int context, bool[] known, int target, int seed)
     {
         var r = new Random(seed);
         var s = new float[variates * total];
-        for (var i = 0; i < s.Length; i++) s[i] = 20f * (i / total + 1) + (float)r.NextDouble();
+        for (var i = 0; i < s.Length; i++) s[i] = 20f * (i / total + 1) + (seed + i / total) * (i % total) + (float)r.NextDouble();
         return new JointSeries(s, variates, context, known, target);
     }
 

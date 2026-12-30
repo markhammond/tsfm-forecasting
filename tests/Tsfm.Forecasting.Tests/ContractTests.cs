@@ -34,7 +34,8 @@ public class ContractTests
                 return new KronosForecaster(tokenizer, decoder, maxContext: 64, cpu) { Rollouts = 6 };
             case "TimesFM":
                 var timesFm = new TimesFmModel(new TimesFmConfig(InputPatchLen: 8, OutputPatchLen: 16, Quantiles: [0.1, 0.5, 0.9],
-                    NumLayers: 2, ModelDims: 32, NumHeads: 4, UseVariateAttention: true, MaxVariates: 8, ValueClip: 1e20));
+                    NumLayers: 2, ModelDims: 32, NumHeads: 4, UseVariateAttention: true, MaxVariates: 8, ValueClip: 1e20,
+                    UseLinearDetrending: true, LinearDetrendingThreshold: 0.5));
                 timesFm.eval();
                 return new TimesFmForecaster(timesFm, cpu);
             case "t0":

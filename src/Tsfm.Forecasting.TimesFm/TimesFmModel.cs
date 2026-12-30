@@ -16,7 +16,8 @@ namespace Tsfm.Forecasting.TimesFm;
 public sealed record TimesFmConfig(
     int InputPatchLen, int OutputPatchLen, double[] Quantiles,
     int NumLayers, long ModelDims, long NumHeads,
-    bool UseVariateAttention, int MaxVariates, double ValueClip)
+    bool UseVariateAttention, int MaxVariates, double ValueClip,
+    bool UseLinearDetrending, double LinearDetrendingThreshold)
 {
     public int Rolls => OutputPatchLen / InputPatchLen;
     public int NumQuantiles => Quantiles.Length;
@@ -36,7 +37,9 @@ public sealed record TimesFmConfig(
             t.GetProperty("num_heads").GetInt64(),
             r.GetProperty("use_variate_attention").GetBoolean(),
             t.GetProperty("max_variates").GetInt32(),
-            r.GetProperty("value_clip").GetDouble());
+            r.GetProperty("value_clip").GetDouble(),
+            r.GetProperty("use_linear_detrending").GetBoolean(),
+            r.GetProperty("linear_detrending_threshold").GetDouble());
     }
 }
 

@@ -51,6 +51,15 @@ public sealed class TimesFmForecaster(TimesFmModel model, Device device, string 
     /// and head counts, and another checkpoint may state a different figure.</summary>
     public int MaxVariates => _c.MaxVariates;
 
+    /// <summary>
+    /// Whether a joint forecast takes the straight line out of a series that mostly follows one,
+    /// out of its known future too, and puts it back on the forecast. On if the checkpoint says
+    /// so, as TimesFM 3.0 does.
+    /// </summary>
+    /// <remarks>It helps a series that keeps to its line. A price does not, so bars are never
+    /// detrended, and a joint forecast of a price is better without.</remarks>
+    public bool LinearDetrending { get; set; } = model.Config.UseLinearDetrending;
+
     public static TimesFmForecaster Load(IModelWeights weights, Device device)
         => new(TimesFmModel.Load(weights, device), device, weights.Name);
 
@@ -121,10 +130,13 @@ public sealed class TimesFmForecaster(TimesFmModel model, Device device, string 
                 var (e, total) = (batch[entries[0]], totals[entries[0]]);
                 for (var v = 0; v < variates; v++)
                 {
+                    var row = j * variates + v;
                     var series = e.Series.Span.Slice(v * total, total);
-                    series[..e.ContextBars].CopyTo(input.Context(j * variates + v, e.ContextBars));
-                    if (!e.KnownFuture.IsEmpty && e.KnownFuture.Span[v])
-                        series.Slice(e.ContextBars, horizon).CopyTo(input.Future(j * variates + v, horizon));
+                    var past = input.Context(row, e.ContextBars);
+                    Span<float> known = !e.KnownFuture.IsEmpty && e.KnownFuture.Span[v] ? input.Future(row, horizon) : [];
+                    series[..past.Length].CopyTo(past);
+                    series.Slice(past.Length, known.Length).CopyTo(known);
+                    if (LinearDetrending) input.Detrend(row, past, known, _c.LinearDetrendingThreshold);
                 }
                 foreach (var i in entries)
                 {
@@ -149,8 +161,8 @@ public sealed class TimesFmForecaster(TimesFmModel model, Device device, string 
 
     /// <summary>
     /// One pass. Reads row <c>targets[j]</c> at the last context patch, undoes its
-    /// normalisation and writes it to slot <c>slots[j]</c> of <paramref name="destination"/>, as
-    /// returns on <paramref name="anchorClose"/> when given.
+    /// normalisation, puts its line back and writes it to slot <c>slots[j]</c> of
+    /// <paramref name="destination"/>, as returns on <paramref name="anchorClose"/> when given.
     /// </summary>
     private void Run(Input input, int[] targets, int horizon, ReadOnlySpan<int> slots, Span<double> destination,
         float[]? anchorClose)
@@ -175,12 +187,19 @@ public sealed class TimesFmForecaster(TimesFmModel model, Device device, string 
         for (var j = 0; j < targets.Length; j++)
         {
             var dst = destination.Slice(slots[j] * block, block);
+            var line = input.Lines[targets[j]];
             for (var i = 0; i < block; i++)
             {
-                var value = head[(long)j * _c.OutputPatchLen * q + i] * sd[j] + m[j];
+                var value = head[(long)j * _c.OutputPatchLen * q + i] * sd[j] + m[j] + (float)line.At(i / q + 1);
                 dst[i] = anchorClose is null ? value : value / anchorClose[j] - 1.0;
             }
         }
+    }
+
+    /// <summary>A straight line through a context, by steps after its last.</summary>
+    private readonly record struct Line(double Level, double Slope)
+    {
+        public double At(int step) => Level + Slope * step;
     }
 
     /// <summary>
@@ -194,6 +213,9 @@ public sealed class TimesFmForecaster(TimesFmModel model, Device device, string 
         public readonly long[] Shape;
         public readonly float[] Values;
         public readonly bool[] Masks, IsTarget;
+
+        /// <summary>What <see cref="Detrend"/> took out of each row; zero where nothing.</summary>
+        public readonly Line[] Lines;
         private readonly int _patch;
 
         public Input(int entries, int variates, int contextPatches, int futurePatches, int patch)
@@ -203,6 +225,7 @@ public sealed class TimesFmForecaster(TimesFmModel model, Device device, string 
             Values = new float[Rows * Patches * patch];
             Masks = new bool[Values.Length];
             IsTarget = new bool[Rows * Patches];
+            Lines = new Line[Rows];
             Masks.AsSpan().Fill(true);
             IsTarget.AsSpan().Fill(true);
         }
@@ -216,6 +239,28 @@ public sealed class TimesFmForecaster(TimesFmModel model, Device device, string 
         {
             IsTarget.AsSpan(row * Patches, Patches).Clear();
             return Open((row * Patches + ContextPatches) * _patch, steps);
+        }
+
+        /// <summary>Takes the least-squares line of a row's context out of it, and out of its known
+        /// future, if less than <paramref name="threshold"/> of the standard deviation is
+        /// left.</summary>
+        /// <remarks>The spread is taken about the mean. The reference takes it from the mean of the
+        /// squares, in float32, and misjudges a series that moves little beside its level.</remarks>
+        public void Detrend(int row, Span<float> context, Span<float> known, double threshold)
+        {
+            double n = context.Length, middle = (n - 1) / 2, mean = 0, tt = 0, ty = 0, yy = 0;
+            foreach (var value in context) mean += value / n;
+            for (var i = 0; i < context.Length; i++)
+            {
+                var (t, y) = (i - middle, context[i] - mean);
+                (tt, ty, yy) = (tt + t * t, ty + t * y, yy + y * y);
+            }
+            var slope = ty / tt;      // NaN for a single step, which the test below then leaves alone
+            if (!(yy - slope * ty < threshold * threshold * yy)) return;
+
+            var line = Lines[row] = new Line(mean + slope * middle, slope);
+            for (var i = 0; i < context.Length; i++) context[i] = (float)(context[i] - line.At(i + 1 - context.Length));
+            for (var i = 0; i < known.Length; i++) known[i] = (float)(known[i] - line.At(i + 1));
         }
 
         private Span<float> Open(int at, int steps)

@@ -68,6 +68,15 @@ update them together: a model package from 0.2.0 does not load with this `Tsfm.F
   follow the context unless a series is known into the future.
 - Values known past the horizon are ignored, as t0 and Timestral do. They used to be read up to
   the end of what was supplied, and moved the forecast.
+- Joint forecasts are detrended, as the reference's are: a series that mostly follows a straight
+  line is forecast around it. `LinearDetrending = false` gives the forecasts of 0.2.0, which are
+  better for a price. Bars are never detrended.
+- `TimesFmConfig` has two more members, `UseLinearDetrending` and `LinearDetrendingThreshold`.
+
+### Tsfm.Forecasting.Timestral
+
+- Forecasts on Metal work. Every one used to throw: the scaler converted to float64, which Metal
+  does not have, before leaving the device.
 
 ### Testing
 
