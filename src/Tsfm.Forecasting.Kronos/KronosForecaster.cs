@@ -11,9 +11,9 @@ namespace Tsfm.Forecasting.Kronos;
 ///
 /// <para>Tensors do not cross this boundary — callers pass spans and receive spans.</para>
 ///
-/// <para><b>No key-value cache</b>, matching the reference: a cache changes the arithmetic
-/// and forfeits checkable parity. Costs one full pass per decode step per rollout, so it
-/// is affordable only at short horizons.</para>
+/// <para>Decodes through a key-value cache by default: one pass over each window's context,
+/// shared by its rollouts, then one bar per step. The reference has none and recomputes the
+/// whole sequence; see <see cref="KeyValueCache"/>.</para>
 /// </summary>
 /// <remarks>Inference is not thread safe.</remarks>
 public sealed class KronosForecaster : IDisposable
@@ -29,6 +29,16 @@ public sealed class KronosForecaster : IDisposable
     /// Whatever the policy, a window's draws never depend on how windows were batched.
     /// </summary>
     public SamplingSeed Seed { get; set; } = SamplingSeeds.AnchorTime;
+
+    /// <summary>
+    /// Reuse attention keys and values between decode steps, and share a window's context
+    /// between its rollouts. On by default.
+    ///
+    /// <para>Off reproduces the reference's arithmetic, one full pass per step and rollout, and
+    /// is what parity is checked on. The two agree to float32 rounding, not bit for bit: about
+    /// one sampled token in 20,000 differs, and its rollout from there on.</para>
+    /// </summary>
+    public bool KeyValueCache { get; set; } = true;
 
     /// <summary>Rows this slice produces, <c>L − K + 1</c>. Size buffers from this; a
     /// wrong count misaligns every row.</summary>
@@ -63,13 +73,13 @@ public sealed class KronosForecaster : IDisposable
 
     public static int OutputCount(int barCount, int contextBars) => barCount - contextBars + 1;
 
-    private KronosForecaster(KronosTokenizerEncoder tokenizer, KronosModel model, Device device)
+    internal KronosForecaster(KronosTokenizerEncoder tokenizer, KronosModel model, Device device)
         => (_tokenizer, _model, _device) = (tokenizer, model, device);
 
     public string CheckpointName { get; private init; } = string.Empty;
 
     /// <summary>Longest context the loaded checkpoint can attend over, in bars.</summary>
-    public int MaxContext { get; private init; }
+    public int MaxContext { get; internal init; }
 
     public static KronosForecaster Load(ICheckpoint checkpoint, Device device)
         => new(KronosTokenizerEncoder.FromCheckpoint(checkpoint, device),
@@ -99,8 +109,8 @@ public sealed class KronosForecaster : IDisposable
     /// <param name="dispersion">Receives the standard deviation across rollouts, or may be
     /// empty to skip computing it.</param>
     /// <param name="contextBars">Bars each window reads, K. Kronos-small tops out at 512.</param>
-    /// <param name="horizon">Bars projected ahead. Costs a full forward pass each, per
-    /// rollout — there is no key-value cache — so long horizons are expensive.</param>
+    /// <param name="horizon">Bars projected ahead, each a decode step. Cheap with
+    /// <see cref="KeyValueCache"/>; without it, a full forward pass per rollout.</param>
     /// <param name="rollouts">Monte Carlo samples per window.</param>
     /// <param name="greedy">Take the argmax instead of sampling. Collapses dispersion.</param>
     /// <param name="temperature">Logit temperature before sampling.</param>
@@ -355,6 +365,9 @@ public sealed class KronosForecaster : IDisposable
     {
         using var scope = NewDisposeScope();
         var bn = take * rollouts;
+        // Context rows per window: rollouts share one when cached.
+        var cached = KeyValueCache;
+        var copies = cached ? 1 : rollouts;
 
         // Normalisation is window-local and causal: statistics come from the same K bars
         // the model reads.
@@ -369,14 +382,14 @@ public sealed class KronosForecaster : IDisposable
 
             // Calendar stamps for the window and its extrapolated horizon, written once and
             // shared by every rollout.
-            var first = stamp.AsSpan(w * rollouts * (k + h) * 5, (k + h) * 5);
+            var first = stamp.AsSpan(w * copies * (k + h) * 5, (k + h) * 5);
             for (var t = 0; t < k; t++) WriteStamp(first, t, times[origin + t]);
             for (var j = 0; j < h; j++)                                  // forward stamps: extrapolated
                 WriteStamp(first, k + j, times[origin + k - 1] + stepMs * (j + 1));
 
-            for (var r = 0; r < rollouts; r++)
+            for (var r = 0; r < copies; r++)
             {
-                var row = w * rollouts + r;
+                var row = w * copies + r;
                 for (var t = 0; t < k; t++)
                 for (var c = 0; c < Channels; c++)
                 {
@@ -389,31 +402,26 @@ public sealed class KronosForecaster : IDisposable
 
         // Slice explicitly. ArrayPool returns arrays longer than requested and the final
         // batch fills fewer rows; reshaping the backing array reinterprets stale values.
-        var xt = tensor(new Memory<float>(x, 0, bn * k * Channels), [bn, (long)k, (long)Channels]).to(_device);
-        var st = tensor(new Memory<float>(stamp, 0, bn * (k + h) * 5), [bn, k + h, 5L]).to(_device);
-
+        var rows = take * copies;
+        var xt = tensor(new Memory<float>(x, 0, rows * k * Channels), [rows, (long)k, (long)Channels]).to(_device);
+        var st = tensor(new Memory<float>(stamp, 0, rows * (k + h) * 5), [rows, k + h, 5L]).to(_device);
         var (s1, s2) = _tokenizer.forward(xt);
-        var pre = cat([s1, zeros(bn, h, ScalarType.Int64, _device)], dim: 1);
-        var post = cat([s2, zeros(bn, h, ScalarType.Int64, _device)], dim: 1);
 
-        // Draw before the loop: sampling must be a pure function of the bar, not of how
+        // Draw before decoding: sampling must be a pure function of the bar, not of how
         // windows were batched.
         if (!greedy) DrawUniforms(source, Seed, start, take, k, rollouts, h, uniforms);
-        for (var step = 0; step < h; step++)
-        {
-            var len = k + step;
-            var (logits, context) = _model.DecodeS1(
-                pre.narrow(1, 0, len), post.narrow(1, 0, len), st.narrow(1, 0, len).contiguous());
-            var a = Pick(logits.select(1, len - 1), greedy, temperature, topP, uniforms, step * 2, bn, rollouts, h, pick);
-            var l2 = _model.DecodeS2(context, a);
-            var b = Pick(l2.select(1, len - 1), greedy, temperature, topP, uniforms, step * 2 + 1, bn, rollouts, h, pick);
-            pre.select(1, len).copy_(a.squeeze(-1));
-            post.select(1, len).copy_(b.squeeze(-1));
-        }
+        Tensor Choose(Tensor logits, int slot)
+            => Pick(logits, greedy, temperature, topP, uniforms, slot, bn, rollouts, h, pick);
 
-        // Decode the whole sequence and keep the generated tail. All six channels are
-        // materialised only when a path is requested; otherwise just the close.
-        var decoded = _tokenizer.Decode(pre, post).narrow(1, k, h);
+        // The generated bars, [bn, h, Channels]. All six channels are materialised only when
+        // a path is requested; otherwise just the close.
+        Tensor decoded;
+        if (cached)
+        {
+            var (a, b) = _model.Rollout(s1, s2, st, h, rollouts, Choose);
+            decoded = _tokenizer.DecodeAdded(s1, s2, a, b).reshape(bn, h, Channels);
+        }
+        else decoded = Recompute(s1, s2, st, k, h, Choose);
         var closes = decoded.select(-1, 3).to(ScalarType.Float32).cpu().data<float>().ToArray();
         var all = path.IsEmpty
             ? []
@@ -456,6 +464,27 @@ public sealed class KronosForecaster : IDisposable
                 window[j * Channels + ch] = reduce(samples);
             }
         }
+    }
+
+    /// <summary>The reference's decode: a full pass over the growing sequence at every step,
+    /// then the whole of it back to bars, of which the generated tail is kept.</summary>
+    private Tensor Recompute(Tensor s1, Tensor s2, Tensor stamp, int k, int h, Func<Tensor, int, Tensor> choose)
+    {
+        using var scope = NewDisposeScope();
+        var pre = cat([s1, zeros(s1.shape[0], h, ScalarType.Int64, _device)], dim: 1);
+        var post = cat([s2, zeros(s2.shape[0], h, ScalarType.Int64, _device)], dim: 1);
+        for (var step = 0; step < h; step++)
+        {
+            using var inner = NewDisposeScope();
+            var len = k + step;
+            var (logits, context) = _model.DecodeS1(
+                pre.narrow(1, 0, len), post.narrow(1, 0, len), stamp.narrow(1, 0, len).contiguous());
+            var a = choose(logits.select(1, len - 1), step * 2);
+            var b = choose(_model.DecodeS2(context, a).select(1, len - 1), step * 2 + 1);
+            pre.select(1, len).copy_(a.squeeze(-1));
+            post.select(1, len).copy_(b.squeeze(-1));
+        }
+        return _tokenizer.Decode(pre, post).narrow(1, k, h).MoveToOuterDisposeScope();
     }
 
     private static double StdDev(ReadOnlySpan<double> v)

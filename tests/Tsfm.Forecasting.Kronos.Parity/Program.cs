@@ -74,6 +74,7 @@ if (engineFixture is not null)
     var expLean = ef.Get("lean");
 
     using var engine = KronosForecaster.Load(checkpoint, device);
+    engine.KeyValueCache = false;      // the reference has none
     var bars = raw.reshape(-1).to(ScalarType.Float32).data<float>().ToArray();
     var ts = times.data<long>().ToArray();
     var rows = KronosForecaster.OutputCount(ts.Length, 384);
@@ -119,6 +120,13 @@ if (engineFixture is not null)
     Console.WriteLine($"{"  -> sign agreement",-26} {signAgree,12}/{n,-11}");
     Console.WriteLine($"{"  -> headroom vs dead-band",-26} {deadBand / Math.Max(worstAbs, 1e-30f),12:N0}x");
     ok &= signAgree == n && worstAbs < deadBand / 100f;
+
+    engine.KeyValueCache = true;
+    ok &= engine.Infer(bars, ts, leanBuf, upBuf, Span<float>.Empty,
+        contextBars: 384, horizon: 1, rollouts: 1, greedy: true, temperature: 1f, topP: 1f, batch: 8);
+    var worstCached = Enumerable.Range(0, n).Max(i => Math.Abs(leanBuf[i] - e[i]));
+    Console.WriteLine($"{"  -> with key-value cache",-26} {worstCached,12:E3}");
+    ok &= worstCached < deadBand / 100f;
 }
 
 Console.WriteLine(ok ? "\nFULL PARITY OK" : "\n*** PARITY FAILED ***");

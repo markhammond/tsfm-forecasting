@@ -90,12 +90,37 @@ public sealed class KronosTokenizerEncoder : nn.Module<Tensor, (Tensor s1, Tenso
     public Tensor Decode(Tensor s1, Tensor s2)
     {
         using var scope = NewDisposeScope();
-        var bits = cat([Unpack(s1, _s1Bits), Unpack(s2, _s2Bits)], dim: -1);
-        var q = (bits.to(ScalarType.Float32) * 2 - 1) * _qScale;
-
-        var z = post_quant_embed.forward(q);
+        var z = post_quant_embed.forward(Dequantise(s1, s2));
         foreach (var block in decoder) z = block.forward(z);
         return head.forward(z).MoveToOuterDisposeScope();
+    }
+
+    /// <summary>As <see cref="Decode"/>, for only the bars that rollouts added to a shared
+    /// context: the decoder is causal, so the context is run once per window. The added tokens
+    /// are all known by now, so each layer takes them in one pass.</summary>
+    /// <param name="s1">Coarse context tokens, <c>[windows, context]</c>.</param>
+    /// <param name="s2">Fine context tokens, likewise.</param>
+    /// <param name="added1">Coarse tokens of the rollouts, <c>[windows, rollouts, horizon]</c>.</param>
+    /// <param name="added2">Fine tokens of the rollouts, likewise.</param>
+    /// <returns><c>[windows, rollouts, horizon, channels]</c>.</returns>
+    internal Tensor DecodeAdded(Tensor s1, Tensor s2, Tensor added1, Tensor added2)
+    {
+        using var scope = NewDisposeScope();
+        var z = post_quant_embed.forward(Dequantise(s1, s2));
+        var y = post_quant_embed.forward(Dequantise(added1, added2));
+        foreach (var block in decoder)
+        {
+            using var cache = new AttentionCache(added1.shape[1], added1.shape[2]);
+            z = block.Prefill(z, cache);
+            y = block.Extend(y, cache);
+        }
+        return head.forward(y).MoveToOuterDisposeScope();
+    }
+
+    private Tensor Dequantise(Tensor s1, Tensor s2)
+    {
+        var bits = cat([Unpack(s1, _s1Bits), Unpack(s2, _s2Bits)], dim: -1);
+        return (bits.to(ScalarType.Float32) * 2 - 1) * _qScale;
     }
 
     private static Tensor Unpack(Tensor indices, long bits)

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Tsfm.Forecasting.Kronos
+
+- Kronos decodes through a key-value cache. A window's context is run once and shared by its
+  rollouts, and each further bar costs one bar rather than the whole sequence: with 30
+  rollouts about 40 times faster one bar ahead and 100 times eight ahead for Kronos-small on
+  Metal, and 30 to 60 times for Kronos-mini on CPU.
+- `KronosForecaster.KeyValueCache`, on by default. Off, the decode is that of 0.2.0, bit for
+  bit, and is what the parity harness checks. On and off agree to float32 rounding: with the
+  same draws about one sampled token in 20,000 differs, and its path from there on.
+- Recomputing frees each step's tensors as it goes; it used to hold every step's logits until
+  the end of the batch.
+- Tests cover every step's logits against the full pass on tiny random-init models, so they
+  bite in CI without weights, and whole paths on Kronos-mini.
+
 ## 0.2.0
 
 ### Tsfm.Forecasting.T0 (Apache-2.0) — new

@@ -291,7 +291,8 @@ forecaster.ForecastBatch(windows, horizon, returns);
 rows, and a `RolloutAggregator` reduces only across the rollouts of one series, at one step
 and channel — never across series. So the two compose without interaction, except in cost:
 memory scales with the product, which is why Kronos's `batch` counts windows and leaves
-rows to be `batch * rollouts`. Sampling is seeded per window from its anchor bar, so
+rows to be `batch * rollouts`. Its cache holds `batch * (context + rollouts * horizon)`
+bars. Sampling is seeded per window from its anchor bar, so
 results do not depend on how windows were grouped into passes. By default two instruments
 anchored on the same bar therefore draw the same uniforms — common random numbers, which
 make cross-sectional comparisons less noisy but leave their errors correlated. That is a
@@ -330,11 +331,16 @@ by placing a tensor rather than trusting the name.
 the NuGet package is never used. Without it, loading fails with a message claiming the
 backend reference is missing — which it is not.
 
-**No model has a key-value cache.** Attention is recomputed over the whole context
-at every decode step, matching the references. A cache would change the arithmetic and
-forfeit checkable parity. For Kronos this costs `horizon` full passes per rollout, so
-long horizons are expensive; TimesFM and t0 emit their whole horizon in one pass and are
-unaffected.
+**Kronos decodes through a key-value cache; the reference does not.** Each window's context
+is run once and shared by its rollouts, and a step then costs one bar rather than the whole
+sequence. With 30 rollouts in batches of 8, Kronos-small on Metal runs about 40 times faster
+one bar ahead and 100 times faster eight ahead; Kronos-mini on CPU gains 30 to 60 times.
+The recursion is the reference's but the arithmetic is not, so results agree to float32
+rounding: about one sampled token in 20,000 falls the other side of a CDF boundary, and that
+path goes its own way from there. Recomputing one row at a time instead of in a batch does as
+much on Metal. Set `KeyValueCache = false` for the reference's own arithmetic, one full pass
+per step and rollout. Parity is checked on that path, and the cache against it. The other
+models emit their whole horizon in one pass and need no cache.
 
 ## Parity
 

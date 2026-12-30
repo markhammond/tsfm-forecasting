@@ -101,6 +101,99 @@ public sealed class RotaryEmbedding
         var (cos, sin) = Cache(q.shape[^2], q.device);
         return (q * cos + RotateHalf(q) * sin, k * cos + RotateHalf(k) * sin);
     }
+
+    /// <summary>Rotate the bars from <paramref name="start"/> on of a sequence that will reach
+    /// <paramref name="total"/>. Sized by the final length, so one table serves every step.</summary>
+    internal Tensor Rotate(Tensor x, long start, long total)
+    {
+        var (cos, sin) = Cache(total, x.device);
+        var n = x.shape[^2];
+        return x * cos.narrow(-2, start, n) + RotateHalf(x) * sin.narrow(-2, start, n);
+    }
+}
+
+/// <summary>
+/// One layer's keys and values for a pass of windows and their rollouts. A window's context is
+/// held once and shared by its rollouts; only the bars a rollout adds are held per rollout, so
+/// memory goes as <c>windows * (context + rollouts * horizon)</c>.
+///
+/// <para>Queries are <c>[windows, heads, rollouts, n, headDim]</c> and never see another
+/// rollout's bars.</para>
+/// </summary>
+internal sealed class AttentionCache(long rollouts, long horizon) : IDisposable
+{
+    private Tensor? _contextKeys, _contextValues;    // [windows, heads, context, headDim]
+    private Tensor? _addedKeys, _addedValues;        // [windows, heads, rollouts, horizon, headDim]
+    private long _context, _added;
+
+    /// <summary>Position of the next bar.</summary>
+    public long Next => _context + _added;
+
+    /// <summary>Bars at the end of the horizon.</summary>
+    public long Total => _context + horizon;
+
+    /// <summary>Keep a context's keys and values. Detached, as the caller's scope ends with its
+    /// layer and the cache outlives it.</summary>
+    public void Fill(Tensor k, Tensor v)
+    {
+        _context = k.shape[2];
+        _contextKeys = k.contiguous().DetachFromDisposeScope();
+        _contextValues = v.contiguous().DetachFromDisposeScope();
+        long[] shape = [k.shape[0], k.shape[1], rollouts, horizon, k.shape[3]];
+        _addedKeys = zeros(shape, k.dtype, k.device).DetachFromDisposeScope();
+        _addedValues = zeros(shape, v.dtype, v.device).DetachFromDisposeScope();
+    }
+
+    /// <summary>Append each rollout's next bars.</summary>
+    public void Append(Tensor k, Tensor v)
+    {
+        var n = k.shape[3];
+        _addedKeys!.narrow(3, _added, n).copy_(k);
+        _addedValues!.narrow(3, _added, n).copy_(v);
+        _added += n;
+    }
+
+    /// <summary>Scaled dot-product attention from each rollout's last <c>n</c> bars over the
+    /// context and that rollout's bars up to and including the one asking.</summary>
+    public Tensor Attend(Tensor q)
+    {
+        using var scope = NewDisposeScope();
+        var (w, heads, r, n, d) = (q.shape[0], q.shape[1], q.shape[2], q.shape[3], q.shape[4]);
+        var scale = 1.0 / Math.Sqrt(d);
+
+        // The context keys have no rollout axis, so all rollouts' queries share one matmul.
+        var scores = q.reshape(w, heads, r * n, d).matmul(_contextKeys!.transpose(-1, -2)).view(w, heads, r, n, _context);
+        if (_added > 0)
+        {
+            var own = q.matmul(_addedKeys!.narrow(3, 0, _added).transpose(-1, -2));
+            if (n > 1)
+            {
+                var bars = arange(_added, ScalarType.Int64, q.device);
+                own = own.masked_fill(bars.gt(bars.narrow(0, _added - n, n).unsqueeze(1)), float.NegativeInfinity);
+            }
+            scores = cat([scores, own], dim: -1);
+        }
+
+        var weights = F.softmax(scores * scale, -1);
+        var mixed = weights.narrow(-1, 0, _context).reshape(w, heads, r * n, _context)
+            .matmul(_contextValues!).view(w, heads, r, n, d);
+        if (_added > 0) mixed += weights.narrow(-1, _context, _added).matmul(_addedValues!.narrow(3, 0, _added));
+        return mixed.MoveToOuterDisposeScope();
+    }
+
+    public void Dispose()
+    {
+        _contextKeys?.Dispose(); _contextValues?.Dispose();
+        _addedKeys?.Dispose(); _addedValues?.Dispose();
+    }
+
+    /// <summary><c>[windows, rollouts, n, heads * headDim]</c> to the query layout.</summary>
+    public static Tensor Split(Tensor t, long heads, long headDim)
+        => t.view(t.shape[0], t.shape[1], t.shape[2], heads, headDim).permute(0, 3, 1, 2, 4);
+
+    /// <summary>The inverse of <see cref="Split"/>.</summary>
+    public static Tensor Merge(Tensor t)
+        => t.permute(0, 2, 3, 1, 4).reshape(t.shape[0], t.shape[2], t.shape[3], t.shape[1] * t.shape[4]);
 }
 
 /// <summary>Causal multi-head self-attention with rotary positions. Projections carry
@@ -122,7 +215,27 @@ public sealed class SelfAttentionWithRope : nn.Module<Tensor, Tensor>
         RegisterComponents();
     }
 
-    public override Tensor forward(Tensor x)
+    public override Tensor forward(Tensor x) => Forward(x, null);
+
+    /// <summary>As <see cref="forward"/>, keeping the keys and values for
+    /// <see cref="Extend"/>.</summary>
+    internal Tensor Prefill(Tensor x, AttentionCache cache) => Forward(x, cache);
+
+    /// <summary>The next bars of every rollout, <c>[windows, rollouts, n, d]</c>, against the
+    /// cached context and the rollout's earlier bars.</summary>
+    internal Tensor Extend(Tensor x, AttentionCache cache)
+    {
+        using var scope = NewDisposeScope();
+        var start = cache.Next;
+        Tensor Split(Tensor t) => AttentionCache.Split(t, _heads, _headDim);
+
+        var q = _rotary.Rotate(Split(q_proj.forward(x)), start, cache.Total);
+        var k = _rotary.Rotate(Split(k_proj.forward(x)), start, cache.Total);
+        cache.Append(k, Split(v_proj.forward(x)));
+        return out_proj.forward(AttentionCache.Merge(cache.Attend(q))).MoveToOuterDisposeScope();
+    }
+
+    private Tensor Forward(Tensor x, AttentionCache? cache)
     {
         using var scope = NewDisposeScope();
         var (b, s) = (x.shape[0], x.shape[1]);
@@ -132,6 +245,7 @@ public sealed class SelfAttentionWithRope : nn.Module<Tensor, Tensor>
         var k = Split(k_proj.forward(x));
         var v = Split(v_proj.forward(x));
         (q, k) = _rotary.Apply(q, k);
+        cache?.Fill(k, v);
 
         var attn = F.scaled_dot_product_attention(q, k, v, is_casual: true);
         var merged = attn.transpose(1, 2).contiguous().view(b, s, _dModel);
@@ -164,10 +278,18 @@ public sealed class KronosTransformerBlock : nn.Module<Tensor, Tensor>
         RegisterComponents();
     }
 
-    public override Tensor forward(Tensor x)
+    public override Tensor forward(Tensor x) => Forward(x, self_attn.forward);
+
+    /// <inheritdoc cref="SelfAttentionWithRope.Prefill"/>
+    internal Tensor Prefill(Tensor x, AttentionCache cache) => Forward(x, h => self_attn.Prefill(h, cache));
+
+    /// <inheritdoc cref="SelfAttentionWithRope.Extend"/>
+    internal Tensor Extend(Tensor x, AttentionCache cache) => Forward(x, h => self_attn.Extend(h, cache));
+
+    private Tensor Forward(Tensor x, Func<Tensor, Tensor> attend)
     {
         using var scope = NewDisposeScope();
-        var h = x + self_attn.forward(norm1.forward(x));
+        var h = x + attend(norm1.forward(x));
         return (h + ffn.forward(norm2.forward(h))).MoveToOuterDisposeScope();
     }
 
@@ -226,6 +348,35 @@ public sealed class CrossAttentionWithRope : nn.Module<Tensor, Tensor, Tensor>
         return out_proj.forward(merged).MoveToOuterDisposeScope();
     }
 
+    // Cached decode asks for one bar at a time, where the rotation is the no-op described
+    // above, so the cached keys are not rotated.
+
+    /// <summary>Keep the keys and values of the context's hidden states,
+    /// <c>[windows, context, d]</c>.</summary>
+    internal void Prefill(Tensor states, AttentionCache cache)
+    {
+        using var scope = NewDisposeScope();
+        var (w, s) = (states.shape[0], states.shape[1]);
+        cache.Fill(k_proj.forward(states).view(w, s, _heads, _headDim).transpose(1, 2),
+                   v_proj.forward(states).view(w, s, _heads, _headDim).transpose(1, 2));
+    }
+
+    /// <summary>Append those of each rollout's newest bar, <c>[windows, rollouts, 1, d]</c>.</summary>
+    internal void Append(Tensor states, AttentionCache cache)
+    {
+        using var scope = NewDisposeScope();
+        cache.Append(AttentionCache.Split(k_proj.forward(states), _heads, _headDim),
+                     AttentionCache.Split(v_proj.forward(states), _heads, _headDim));
+    }
+
+    /// <summary>One query per rollout, <c>[windows, rollouts, 1, d]</c>, over all of its bars.</summary>
+    internal Tensor Query(Tensor query, AttentionCache cache)
+    {
+        using var scope = NewDisposeScope();
+        var q = AttentionCache.Split(q_proj.forward(query), _heads, _headDim);
+        return out_proj.forward(AttentionCache.Merge(cache.Attend(q))).MoveToOuterDisposeScope();
+    }
+
     public void Load(Safetensors st, string p)
     {
         foreach (var (proj, name) in new[] { (q_proj, "q_proj"), (k_proj, "k_proj"), (v_proj, "v_proj"), (out_proj, "out_proj") })
@@ -255,6 +406,20 @@ public sealed class DependencyAwareLayer : nn.Module<Tensor, Tensor, Tensor>
         using var scope = NewDisposeScope();
         var attn = cross_attn.forward(siblingEmbed, hiddenStates);
         return norm.forward(hiddenStates + attn).MoveToOuterDisposeScope();
+    }
+
+    /// <inheritdoc cref="CrossAttentionWithRope.Prefill"/>
+    internal void Prefill(Tensor states, AttentionCache cache) => cross_attn.Prefill(states, cache);
+
+    /// <inheritdoc cref="CrossAttentionWithRope.Append"/>
+    internal void Append(Tensor states, AttentionCache cache) => cross_attn.Append(states, cache);
+
+    /// <summary>Condition each rollout's newest bar alone. <see cref="forward"/> conditions every
+    /// position, of which decoding reads only the last.</summary>
+    internal Tensor Condition(Tensor last, Tensor siblingEmbed, AttentionCache cache)
+    {
+        using var scope = NewDisposeScope();
+        return norm.forward(last + cross_attn.Query(siblingEmbed, cache)).MoveToOuterDisposeScope();
     }
 
     public void Load(Safetensors st, string p)
